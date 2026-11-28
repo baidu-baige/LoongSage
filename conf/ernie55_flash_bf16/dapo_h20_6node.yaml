@@ -62,7 +62,7 @@ agentflow:
   tokenizer:
     think_tags: ["<ernie:think>", "</ernie:think>"]
     generation_prompt_kwargs:
-      enable_thinking: ture
+      enable_thinking: true
   router:
     middleware:
       parser:
@@ -75,9 +75,9 @@ trainer:
   mini_batch_size: 128
   max_tokens_per_gpu: 8192           # x CP4 = 32768 tokens per micro-batch, above prompt + 20480
   use_dynamic_batch_size: true
-  use_rollout_routing_replay: false  # ERNIE router has no replay hook
-  use_fp32_lm_head: false
-  deterministic_mode: false
+  use_rollout_routing_replay: true
+  use_fp32_lm_head: true
+  deterministic_mode: true
   save_freq: 10                      # dist ckpt incl. fp32 optimizer state is ~3.5 TB per save
   save_hf: false
   async_save: true

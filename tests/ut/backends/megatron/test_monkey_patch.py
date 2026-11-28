@@ -284,3 +284,65 @@ def test_ernie55_key_check_ignores_scale_companions(monkeypatch):
     keys = {"m.a.weight", "m.a.weight_scale_inv", "m.o_group", "m.o_group_scale_inv", "m.orphan_scale_inv"}
     ernie55_mappings.check_ernie55_checkpoint_keys({}, keys)
     assert captured == [{"m.a.weight", "m.o_group", "m.orphan_scale_inv"}]
+
+
+def _fake_ernie_router(router_replay, num_experts=8, topk=3):
+    import torch
+
+    generator = torch.Generator().manual_seed(0)
+    return types.SimpleNamespace(
+        config=types.SimpleNamespace(num_moe_experts=num_experts, ernie_norm_topk_prob=True),
+        topk=topk,
+        expert_bias=torch.randn(num_experts, generator=generator),
+        routed_scaling_factor_param=torch.rand(num_experts, generator=generator) + 0.5,
+        frozen_expert_bias=True,
+        apply_z_loss=lambda scores, padding_mask=None: scores,
+        router_replay=router_replay,
+    )
+
+
+def test_ernie55_routing_replay_patch_is_installed():
+    moe = pytest.importorskip("megatron.bridge.models.ernie.modeling_ernie55.moe")
+    from megatron.bridge.models.ernie import ernie55_config
+
+    assert moe.Ernie55SplitFeatureRouter.routing._coda_routing_replay
+    assert moe.validate_ernie55_moe_config._coda_routing_replay
+    assert ernie55_config.validate_ernie55_moe_config is moe.validate_ernie55_moe_config
+
+
+def test_ernie55_routing_without_replay_action_matches_upstream():
+    import torch
+    from megatron.core.transformer.moe.router_replay import RouterReplay
+
+    moe = pytest.importorskip("megatron.bridge.models.ernie.modeling_ernie55.moe")
+    routing = moe.Ernie55SplitFeatureRouter.routing
+    logits = torch.rand(5, 8) * 2
+    upstream = routing(_fake_ernie_router(None), logits)  # router_replay=None -> upstream body
+    replayed = routing(_fake_ernie_router(RouterReplay()), logits)  # no global action -> biased top-k
+    for got, want in zip(replayed, upstream):
+        assert torch.equal(got, want)
+
+
+def test_ernie55_routing_replay_forward_uses_rollout_experts_and_unbiased_scores():
+    import torch
+    from megatron.core.transformer.moe.router_replay import RouterReplay, RouterReplayAction
+
+    moe = pytest.importorskip("megatron.bridge.models.ernie.modeling_ernie55.moe")
+    replay = RouterReplay()
+    try:
+        target = torch.tensor([[0, 1, 2], [5, 6, 7], [1, 3, 5], [0, 4, 7], [2, 3, 6]])
+        replay.set_target_indices(target)
+        replay.set_router_replay_action(RouterReplayAction.REPLAY_FORWARD)
+        router = _fake_ernie_router(replay)
+        logits = torch.rand(5, 8) * 2
+
+        probs, routing_map = moe.Ernie55SplitFeatureRouter.routing(router, logits)
+
+        expected_map = torch.zeros(5, 8, dtype=torch.bool).scatter(-1, target, True)
+        assert torch.equal(routing_map, expected_map)
+        gate = logits.gather(-1, target)
+        gate = gate / (gate.sum(-1, keepdim=True) + moe._TOPK_NORM_EPS)
+        gate = gate * router.routed_scaling_factor_param[target]
+        torch.testing.assert_close(probs.gather(-1, target), gate, rtol=0, atol=0)
+    finally:
+        RouterReplay.global_router_replay_instances.remove(replay)
