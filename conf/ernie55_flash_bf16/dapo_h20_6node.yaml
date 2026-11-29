@@ -1,23 +1,20 @@
 # @package _global_
-# GSM8K (single-turn) RL on the full 43-layer ERNIE-5.5-Flash-Base (bf16), 6-node H20
-# (6 x 8 = 48 GPUs), colocated rollout + training.
+# DAPO math (single-turn) RL on the full 43-layer ERNIE-5.5-Flash-Preview with bf16 weights, 6-node
+# H20 (6 x 8 = 48 GPUs), colocated rollout + training. For the released FP8/MXFP4 weights with
+# weight QAT, see ernie55_flash/dapo_h20_6node.
 #
-# The raw Base checkpoint has no SFT, so GSM8K is the easiest bootstrap: direct Q -> A, no agent,
-# no tool-call format, thinking off, no length penalty. The base model then has reward variance
-# and GRPO gets a real gradient.
-#
-#   hf download baidu/ERNIE-5.5-Flash-Base-BF16 --local-dir /root/ERNIE-5.5-Flash-Base-BF16
-#   hf download openai/gsm8k --repo-type=dataset --local-dir /root/gsm8k
+#   hf download baidu/ERNIE-5.5-Flash-Preview-BF16 --local-dir /root/ERNIE-5.5-Flash-Preview-BF16
+#   hf download Haitao999/DAPO-Math-17k-unique --repo-type=dataset --local-dir /root/dapo-math
 #
 #   # Run the same command on every machine
 #   bash examples/start_ray_cluster.sh <master-ip>
 #
-#   # Once the cluster is ready, run this on the head node only
-#   # (prompt_data_path must name a single .jsonl/.parquet file)
-#   bash examples/start.sh ernie55_flash/gsm8k_h20_6node \
-#     checkpoint_path=/root/ckpt/ernie55_gsm8k \
-#     hf_model_path=/root/ERNIE-5.5-Flash-Base-BF16 \
-#     data_source.dataset.prompt_data_path=/root/gsm8k/main/train-00000-of-00001.parquet
+#   # Once the cluster is ready, run this on the head node only (the defaults below point at
+#   # the shared copies; override them for other locations)
+#   bash examples/start.sh ernie55_flash_bf16/dapo_h20_6node \
+#     checkpoint_path=/root/ckpt/ernie55_dapo \
+#     hf_model_path=/root/ERNIE-5.5-Flash-Preview-BF16 \
+#     data_source.dataset.prompt_data_path=/root/dapo-math
 #
 # checkpoint_path and hf_model_path must live on storage that every node can reach
 # through the same path.
@@ -33,14 +30,14 @@ total_steps: 300
 data_source:
   dataset:
     prompt_data_path: ???
-    data_pre_processor: "gsm8k"   
-    input_key: question
-    label_key: answer
+    input_key: prompt
+    label_key: reward_model
   reward:
-    name: gsm8k               
+    name: dapo_math
+    #overlong_penalty_length: 2048
   num_prompts_per_step: 16
   num_trajectories_per_prompt: 8
-  max_response_len_per_trajectory: 4096
+  max_response_len_per_trajectory: 20480
 
 rollout:
   env_vars:
@@ -57,16 +54,15 @@ rollout:
   sglang_replicas:
     regular:
       num_nodes: 6
+      # The full model does not fit in a 4-GPU replica.
       num_gpus_per_replica: 8
 
 agentflow:
   dump_trajectory_path: "log/trajectories"
   tokenizer:
-    # The checkpoint ships no chat template; this is Megatron-Bridge's ERNIE 5.5 SFT template.
-    custom_chat_template_path: ernie55_flash/ernie55_chat_template.jinja
     think_tags: ["<ernie:think>", "</ernie:think>"]
     generation_prompt_kwargs:
-      enable_thinking: false  # base model cannot manage the <ernie:think> block; answer directly
+      enable_thinking: true
   router:
     middleware:
       parser:
@@ -77,11 +73,11 @@ trainer:
   num_gpus_per_node: 8
   num_nodes: 6
   mini_batch_size: 128
-  max_tokens_per_gpu: 4096           # x CP4 = 16384 tokens per micro-batch, above prompt + 4096
+  max_tokens_per_gpu: 8192           # x CP4 = 32768 tokens per micro-batch, above prompt + 20480
   use_dynamic_batch_size: true
-  use_rollout_routing_replay: false  # ERNIE router has no replay hook
-  use_fp32_lm_head: false
-  deterministic_mode: false
+  use_rollout_routing_replay: true
+  use_fp32_lm_head: true
+  deterministic_mode: true
   save_freq: 10                      # dist ckpt incl. fp32 optimizer state is ~3.5 TB per save
   save_hf: false
   async_save: true
@@ -107,8 +103,6 @@ megatron:
     recompute_granularity: full
     recompute_method: uniform
     recompute_num_layers: 1
-    # Train the D layers' DSA indexer with its KL loss, as Bridge's ERNIE 5.5 recipe does.
-    dsa_indexer_loss_coeff: 0.01
     dsa_indexer_use_sparse_loss: true
   optimizer:
     lr: 1.0e-6
