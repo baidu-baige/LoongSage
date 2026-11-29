@@ -45,10 +45,10 @@ trainer:
   num_gpus_per_node: 8
   num_nodes: 6
   mini_batch_size: ${data_source.num_prompts_per_step}
-  max_tokens_per_gpu: 8192           # x CP4 = 32768 tokens per micro-batch
+  max_tokens_per_gpu: 8192
   use_dynamic_batch_size: true
   use_fp32_lm_head: false
-  deterministic_mode: false          # the D layers' deterministic sparse-attention backward is SM100-only
+  deterministic_mode: true          
   qat: true
   save_freq: 50                      # dist ckpt incl. fp32 optimizer state is ~3.5 TB per save
   save_hf: true                      # the checkpoint's own format (~155 GB per save)

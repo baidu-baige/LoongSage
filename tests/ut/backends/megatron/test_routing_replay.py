@@ -196,3 +196,18 @@ def test_setup_fails_loudly_when_no_router_found():
          patch.object(model_mod, "prepare_routing_replay_data", return_value=torch.zeros(5, NUM_LAYERS, TOPK)):
         with pytest.raises(AssertionError, match="no live RouterReplay"):
             model_mod.setup_routing_replay(None, batch, chunk)
+
+
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        # DeepSeek-V4: every decoder layer is attention + MoE, PP pipes are dropped.
+        ("WEHE|CEHE/CE", (4, {1: 0, 3: 1, 5: 2, 7: 3})),
+        # ERNIE 5.5: layer 0 is dense (first_k_dense_replace=1). SGLang keeps a zero row for it,
+        # so the MoE layers map to decoder layers 1..3, not MoE ranks 0..2.
+        ("H-DEHE|DE", (4, {3: 1, 5: 2, 7: 3})),
+    ],
+)
+def test_hybrid_layer_map_indexes_decoder_layers(pattern, expected):
+    cfg = SimpleNamespace(hybrid_layer_pattern=pattern, num_layers=len(pattern))
+    assert model_mod._routing_replay_layer_map(cfg, torch.nn.Module()) == expected
