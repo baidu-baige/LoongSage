@@ -32,14 +32,15 @@ def _normalize(text: str) -> str:
     return text
 
 
-def _outcome_reward(predicted: str | None, ground_truth: str) -> float:
+def _outcome_reward(predicted: str | int | float | None, ground_truth: str) -> float:
     """Binary outcome reward: 1.0 if predicted matches ground_truth after normalisation, else 0.0.
 
     Substring containment is deliberately not accepted: a fragment of the answer (a surname for
-    a full name, ``"200"`` for ``"2004"``) or a list of guesses that contains it would otherwise
-    receive full credit.
+    a full name, ``"200"`` for ``"2004"``), a numeric superset (``"2004"`` for ``"200"``) or a
+    list of guesses that contains it would otherwise receive full credit.
     """
-    if not predicted:
+    # predicted comes from the finish tool's JSON and may be a number; 0 is a valid answer
+    if predicted is None or not str(predicted).strip():
         return 0.0
     if str(predicted).strip().lower() == str(ground_truth).strip().lower():
         return 1.0
