@@ -33,6 +33,11 @@ class TestBcpOutcomeReward(unittest.TestCase):
     def test_empty_prediction_is_zero(self):
         self.assertEqual(_outcome_reward(None, "Boston"), 0.0)
         self.assertEqual(_outcome_reward("", "Boston"), 0.0)
+        self.assertEqual(_outcome_reward("  ", "Boston"), 0.0)
+
+    def test_numeric_prediction(self):
+        self.assertEqual(_outcome_reward(0, "0"), 1.0)
+        self.assertEqual(_outcome_reward(1944, "1944"), 1.0)
 
     def test_answer_fragment_is_not_credited(self):
         self.assertEqual(_outcome_reward("Hirst", "Georgia Hirst"), 0.0)
@@ -52,7 +57,7 @@ class TestBcpOutcomeReward(unittest.TestCase):
 
 class TestBcpReward(unittest.TestCase):
     def setUp(self):
-        self.reward_fn = create_reward_fn(OmegaConf.create({"name": "bcp"}))
+        self.reward_fn = create_reward_fn(OmegaConf.create({"name": "bcp", "group_rm": False}))
 
     def test_fragment_answer_gets_process_reward_only(self):
         messages = [{"role": "user", "content": "q"}, _finish("Hirst")]
