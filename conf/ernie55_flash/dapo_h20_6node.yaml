@@ -1,15 +1,6 @@
 # @package _global_
 # DAPO math RL on the full 43-layer ERNIE-5.5-Flash-Preview in its released FP8/MXFP4 format,
-# 6-node H20 (6 x 8 = 48 GPUs), colocated, with weight QAT. The same model with bf16 weights is
-# in ernie55_flash_bf16/dapo_h20_6node.
-#
-# The rollout serves the checkpoint's own format: dense linears FP8 e4m3 with 128x128 power-of-two
-# scales (W8A8), routed experts MXFP4 (W4A16). The trainer loads the same directory, dequantized
-# to bf16 by the bridge (coda/backends/megatron/monkey_patch.py). Each weight sync re-quantizes
-# into that format, and trainer.qat snaps the quantized weights onto the grid after every
-# optimizer step, so the rollout runs exactly the training weights. Activation QAT is not
-# modeled for ERNIE (the QAT adapter registers no activation hooks). See
-# coda/backends/megatron/qat.py (Ernie55Adapter) for kv_b_proj and the fp32 latent projections.
+# 6-node H20 (6 x 8 = 48 GPUs), colocated, with weight QAT. 
 #
 #   hf download baidu/ERNIE-5.5-Flash-Preview --local-dir /root/ERNIE-5.5-Flash-Preview
 #   hf download Haitao999/DAPO-Math-17k-unique --repo-type=dataset --local-dir /root/dapo-math
@@ -58,13 +49,6 @@ rollout:
     disable_cuda_graph: false
     ep_size: 8
     max_running_requests: 128
-    # The Preview config marks its MXFP4 experts only with `expert_dtype`, which sglang does not
-    # read; without routed_experts_quant_method it loads them as FP8 and fails. The override
-    # replaces the whole quantization_config, so every field is repeated.
-    json_model_override_args: >-
-      {"quantization_config": {"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8",
-      "expert_dtype": "mxfp4", "routed_experts_quant_method": "mxfp4", "scale_fmt": "ue8m0",
-      "weight_block_size": [128, 128]}}
     # The only MoE backend with the in-place MXFP4 weight update (and SiTU) in the sglang patch;
     # `auto` picks the triton FP8 MoE, which fails on the MXFP4 experts.
     moe_runner_backend: flashinfer_mxfp4
@@ -91,11 +75,11 @@ trainer:
   num_gpus_per_node: 8
   num_nodes: 6
   mini_batch_size: 128
-  max_tokens_per_gpu: 8192           # x CP4 = 32768 tokens per micro-batch, above prompt + 20480
+  max_tokens_per_gpu: 8192
   use_dynamic_batch_size: true
-  use_rollout_routing_replay: false  # ERNIE router has no replay hook
-  use_fp32_lm_head: false
-  deterministic_mode: false
+  use_rollout_routing_replay: true
+  use_fp32_lm_head: true
+  deterministic_mode: true
   qat: true                          # weight QAT; set false for the FP8/FP4-rollout baseline
   save_freq: 10                      # dist ckpt incl. fp32 optimizer state is ~3.5 TB per save
   save_hf: false                     # true writes the checkpoint's own format (~155 GB per save)
@@ -112,7 +96,6 @@ megatron:
     virtual_pipeline_model_parallel_size: null
     context_parallel_size: 4
     sequence_packing_scheduler: "default_dynamic_cp"
-    # Global THD layout with cu_seqlens_*_padded set; the H layers need it at CP>1.
     cp_partition_mode: contiguous
     # ERNIE 5.5 hyper-connections exchange fp32 residual streams across PP stages;
     # a narrower pipeline dtype would round them at every boundary (Bridge enforces this).
@@ -122,8 +105,6 @@ megatron:
     recompute_granularity: full
     recompute_method: uniform
     recompute_num_layers: 1
-    # Train the D layers' DSA indexer with its KL loss, as Bridge's ERNIE 5.5 recipe does.
-    dsa_indexer_loss_coeff: 0.01
     dsa_indexer_use_sparse_loss: true
   optimizer:
     lr: 1.0e-6

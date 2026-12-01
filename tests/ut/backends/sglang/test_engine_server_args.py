@@ -1,4 +1,4 @@
-"""Unit tests for how coda.backends.sglang.engine._compute_server_args sets `enable_multimodal`."""
+"""Unit tests for coda.backends.sglang.engine._compute_server_args."""
 
 import unittest
 
@@ -7,6 +7,7 @@ from omegaconf import OmegaConf
 
 pytest.importorskip("sglang", reason="SGLang is not installed")
 
+from coda.backends.sglang.channel_loader import LOADER_FQN  # noqa: E402
 from coda.backends.sglang.engine import _compute_server_args  # noqa: E402
 
 
@@ -49,6 +50,11 @@ class TestEnableMultimodal(unittest.TestCase):
         self.assertIs(args["enable_multimodal"], False)
         args = _server_args(_config(multimodal_enable=False), {"enable_multimodal": True})
         self.assertIs(args["enable_multimodal"], True)
+
+
+class TestCustomWeightLoader(unittest.TestCase):
+    def test_channel_loader_is_registered(self):
+        self.assertEqual(_server_args(_config())["custom_weight_loader"], [LOADER_FQN])
 
 
 if __name__ == "__main__":

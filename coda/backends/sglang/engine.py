@@ -7,14 +7,17 @@ supporting distributed deployment, weight updates, and fault tolerance.
 import logging
 import multiprocessing
 import os
+import secrets
 import time
 from typing import override
 
 import requests
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils import kill_process_tree
+from sglang.srt.utils.auth import admin_auth_headers
 from coda.backends.rollout_worker import RolloutWorker
+from coda.backends.sglang.channel_loader import LOADER_FQN, encode_channel_meta
 from coda.utils.logging_utils import redact_secrets
 logger = logging.getLogger(__name__)
 
@@ -27,7 +30,7 @@ class SglangEngine(RolloutWorker):
     @classmethod
     def runtime_env_vars(cls) -> dict:
         """Return runtime environment variables for the SGLang engine."""
-        return  {
+        env_vars = {
             key: os.environ.get(key, default_val)
             for key, default_val in {
                 "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "false",
@@ -43,6 +46,12 @@ class SglangEngine(RolloutWorker):
                 "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
             }.items()
         }
+        # SGLang refuses its admin routes (weight update, memory release) unless the server has an
+        # admin key. One key per run: it is set in the driver's own environment, where the router
+        # reads it, so every call and every engine (server and client side) gets the same key.
+        os.environ.setdefault("SGLANG_ADMIN_API_KEY", secrets.token_urlsafe(32))
+        env_vars["SGLANG_ADMIN_API_KEY"] = os.environ["SGLANG_ADMIN_API_KEY"]
+        return env_vars
 
     @classmethod
     def validate_config(cls, config):
@@ -104,6 +113,7 @@ class SglangEngine(RolloutWorker):
         )
 
         self.node_rank = server_args_dict["node_rank"]
+        self.tp_size = server_args_dict["tp_size"]
         self.server_host = server_args_dict["host"]
         self.server_port = server_args_dict["port"]
 
@@ -158,7 +168,7 @@ class SglangEngine(RolloutWorker):
             return
 
         url = f"http://{self.server_host}:{self.server_port}/{endpoint}"
-        response = requests.post(url, json=payload or {}, timeout=timeout or 30.0)
+        response = requests.post(url, json=payload or {}, headers=admin_auth_headers(), timeout=timeout or 30.0)
         try:
             response.raise_for_status()
         except requests.exceptions.HTTPError as e:
@@ -198,6 +208,7 @@ class SglangEngine(RolloutWorker):
             try:
                 response = requests.get(
                     f"http://{self.server_host}:{self.server_port}/flush_cache",
+                    headers=admin_auth_headers(),
                     timeout=timeout,
                 )
                 if response.status_code == 200:
@@ -226,9 +237,16 @@ class SglangEngine(RolloutWorker):
     def update_weights_from_channel(self, meta_dict: dict):
         """Pull new weights over the already-established transfer-mesh channel.
 
+        The weights arrive through SGLang's /update_weights_from_tensor with the
+        channel loader as load_format; the request only carries the ChannelMeta.
+        It runs inside a begin/end_weight_update session, whose end re-derives the
+        kernel layouts (e.g. MXFP8 swizzled scales) from the freshly loaded weights.
+
         Args:
-            meta_dict: The ChannelMeta dict
+            meta_dict: The ChannelMeta dict, plus the ``weight_version`` label.
         """
+        meta_dict = dict(meta_dict)
+        weight_version = meta_dict.pop("weight_version")
         # Ensure the prefix/KV cache computed under the old weights is dropped before
         # the new weights take effect. The colocate offload path (release_memory_occupation)
         # already flushed and set the marker; in that case we skip the redundant flush here.
@@ -236,11 +254,23 @@ class SglangEngine(RolloutWorker):
         # marker is cleared afterwards so the next version flushes exactly once.
         if not self._cache_flushed:
             self._flush_cache()
-        result = self._make_request(
-            "update_weights_from_channel",
-            meta_dict,
-            timeout=600.0,
-        )
+        # selector="target": the draft runner would call the loader again and wait for a
+        # second stream the trainer never sends.
+        self._make_request("begin_weight_update", {"selector": "target"}, timeout=600.0)
+        try:
+            result = self._make_request(
+                "update_weights_from_tensor",
+                {
+                    "serialized_named_tensors": encode_channel_meta(meta_dict, self.tp_size),
+                    "load_format": LOADER_FQN,
+                    "selector": "target",
+                    "weight_version": weight_version,
+                },
+                timeout=600.0,
+            )
+        finally:
+            # Always close the session, or the next begin_weight_update is rejected.
+            self._make_request("end_weight_update", {}, timeout=600.0)
         self._cache_flushed = False
         return result
 
@@ -330,6 +360,8 @@ def _compute_server_args(
         "enable_fp32_lm_head": config.trainer.use_fp32_lm_head,
         "dtype": "auto",
         "enable_multimodal": config.multimodal.enable,
+        # Allow-list of loaders a request may name as load_format; update_weights_from_channel uses this one.
+        "custom_weight_loader": [LOADER_FQN],
     }
     if config.colocate:
         # Breakable CUDA graph is not compatible with memory saver mode
@@ -347,6 +379,9 @@ def _compute_server_args(
         kwargs["prefill_round_robin_balance"] = True
 
     for key, value in engine_args.items():
+        # Nested sglang_args (e.g. engram_config) arrive as OmegaConf nodes; ServerArgs wants plain dicts/lists.
+        if isinstance(value, (DictConfig, ListConfig)):
+            value = OmegaConf.to_container(value, resolve=True)
         kwargs[key] = value
 
     # sglang_args is a verbatim ServerArgs passthrough and may carry api_key.
@@ -410,6 +445,8 @@ def _wait_server_healthy(base_url, api_key, is_process_alive):
         "Content-Type": "application/json; charset=utf-8",
         "Authorization": f"Bearer {api_key}",
     }
+    # /flush_cache and /freeze_gc are admin routes: with an admin key set they accept only that key.
+    admin_headers = {**headers, **admin_auth_headers()}
 
     with requests.Session() as session:
         while True:
@@ -429,7 +466,7 @@ def _wait_server_healthy(base_url, api_key, is_process_alive):
         # use flush_cache to make sure the working queue is empty, so that we can do offload
         while True:
             try:
-                response = session.get(f"{base_url}/flush_cache", headers=headers)
+                response = session.get(f"{base_url}/flush_cache", headers=admin_headers)
                 if response.status_code == 200:
                     break
 
@@ -445,7 +482,7 @@ def _wait_server_healthy(base_url, api_key, is_process_alive):
         # SGLang's own post-warmup freeze_gc is disabled in _run_server; do it here,
         # where the server is known to be serving.
         try:
-            response = session.post(f"{base_url}/freeze_gc", headers=headers, timeout=30)
+            response = session.post(f"{base_url}/freeze_gc", headers=admin_headers, timeout=30)
             response.raise_for_status()
         except requests.RequestException as e:
             logger.warning("freeze_gc failed, GC stays unfrozen: %s", e)
