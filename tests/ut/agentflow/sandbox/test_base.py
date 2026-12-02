@@ -205,3 +205,172 @@ def test_nonzero_exit_is_not_a_timeout(monkeypatch, make_client) -> None:
     assert result["timed_out"] is False
     assert result["error"] == ""
     assert (result["exit_code"], result["success"]) == (2, False)
+
+
+# ---------------------------------------------------------------------------
+# Exit-time cleanup: sandboxes are labelled and deleted in bulk
+# ---------------------------------------------------------------------------
+
+
+def test_close_and_delete_all_closes_every_client_before_deleting() -> None:
+    from coda.agentflow.sandbox.base import close_and_delete_all
+
+    clients = [_FakeClient(), _FakeClient()]
+    closed_at_delete: list[list[bool]] = []
+    for client in clients:
+        client.delete_all = lambda: closed_at_delete.append([c.closed for c in clients])
+
+    close_and_delete_all(clients, timeout_seconds=5)
+
+    assert closed_at_delete == [[True, True], [True, True]]
+
+
+def test_close_and_delete_all_survives_a_failing_or_slow_backend(caplog) -> None:
+    import threading
+    import time
+
+    from coda.agentflow.sandbox.base import RUN_LABEL, close_and_delete_all
+
+    release = threading.Event()
+    failing, slow = _FakeClient(), _FakeClient()  # failing: no bulk delete implemented
+    slow.delete_all = lambda: release.wait(10)
+
+    start = time.monotonic()
+    try:
+        close_and_delete_all([failing, slow], timeout_seconds=0.1)
+    finally:
+        release.set()
+
+    assert time.monotonic() - start < 5
+    assert "cannot delete its sandboxes in bulk" in caplog.text
+    assert RUN_LABEL in caplog.text  # tells the operator what to clean up by hand
+
+
+def test_k8s_labels_pods_and_deletes_them_by_label(monkeypatch) -> None:
+    import yaml
+
+    from coda.agentflow.sandbox.base import RUN_ID, RUN_LABEL, RUN_LABEL_KEY
+
+    client = _k8s_client()
+    calls: list[tuple[list[str], str | None]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append((cmd, kwargs.get("input")))
+        return _completed(0, stdout='pod "a" force deleted\npod "b" force deleted\n')
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    client.create(image="img")
+    client.delete_all()
+
+    manifest = yaml.safe_load(next(stdin for cmd, stdin in calls if "apply" in cmd))
+    assert manifest["metadata"]["labels"][RUN_LABEL_KEY] == RUN_ID
+    delete_cmd = calls[-1][0]
+    assert delete_cmd[delete_cmd.index("--selector") + 1] == RUN_LABEL
+    assert {"--force", "--grace-period=0", "--wait=false", "--request-timeout=30s"} <= set(delete_cmd)
+
+
+def test_k8s_delete_all_retries_transient_api_server_failure(monkeypatch) -> None:
+    client = _k8s_client()
+    attempts = 0
+
+    def fake_run(cmd, *args, **kwargs):
+        nonlocal attempts
+        if "delete" not in cmd:
+            return _completed(0)
+        attempts += 1
+        if attempts < 3:
+            return _completed(1, stderr="Unable to connect to the server: i/o timeout")
+        return _completed(0, stdout='pod "a" force deleted\n')
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr("coda.agentflow.sandbox.k8s_sandbox.time.sleep", lambda _: None)
+
+    client.delete_all()
+
+    assert attempts == 3
+def test_k8s_pod_applied_after_close_is_deleted(monkeypatch) -> None:
+    client = _k8s_client()
+    deleted: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        if "apply" in cmd:
+            client.close()  # exit-time cleanup lands before the apiserver knows the pod
+        if "delete" in cmd:
+            deleted.append(cmd)
+        return _completed(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="closed while creating"):
+        client.create(image="img")
+
+    assert len(deleted) == 1
+
+
+def test_docker_labels_containers_and_removes_them_by_label(monkeypatch) -> None:
+    from coda.agentflow.sandbox.base import RUN_LABEL
+
+    client = _docker_client()
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        return _completed(0, stdout="cid1\ncid2\n" if cmd[1] == "ps" else "cid1\n")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    client.create(image="img")
+    client.delete_all()
+
+    run_cmd = calls[0]
+    assert run_cmd[run_cmd.index("--label") + 1] == RUN_LABEL
+    assert ["docker", "ps", "-aq", "--filter", f"label={RUN_LABEL}"] in calls
+    assert calls[-1] == ["docker", "rm", "-f", "cid1", "cid2"]
+
+
+def test_docker_container_started_after_close_is_removed(monkeypatch) -> None:
+    client = _docker_client()
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        calls.append(cmd)
+        client.close()  # exit-time cleanup lands while `docker run` is in flight
+        return _completed(0, stdout="cid1\n")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(RuntimeError, match="closed while creating"):
+        client.create(image="img")
+
+    assert calls[-1] == ["docker", "rm", "-f", "cid1"]
+
+
+@pytest.mark.parametrize("make_client", [_docker_client, _k8s_client])
+def test_closed_client_refuses_to_create(monkeypatch, make_client) -> None:
+    client = make_client()
+    client.close()
+    calls: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **k: calls.append(cmd) or _completed(0))
+
+    with pytest.raises(RuntimeError, match="is closed"):
+        client.create(image="img")
+
+    assert calls == []
+
+
+def test_k8s_run_label_survives_an_empty_labels_field(monkeypatch) -> None:
+    import yaml
+
+    from coda.agentflow.sandbox.base import RUN_ID, RUN_LABEL_KEY
+    from coda.agentflow.sandbox.k8s_sandbox import K8sSandboxClient
+
+    client = K8sSandboxClient(pod_manifest={"metadata": {"labels": None}})
+    applied: list[str] = []
+
+    def fake_run(cmd, *args, **kwargs):
+        if "apply" in cmd:
+            applied.append(kwargs["input"])
+        return _completed(0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    client.create(image="img")
+
+    assert yaml.safe_load(applied[0])["metadata"]["labels"] == {RUN_LABEL_KEY: RUN_ID}
+

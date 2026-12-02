@@ -12,7 +12,7 @@ import uuid
 from typing import Any
 
 from coda.agentflow.sandbox import register_sandbox
-from coda.agentflow.sandbox.base import SandboxClient, decode_output
+from coda.agentflow.sandbox.base import RUN_ID, RUN_LABEL, RUN_LABEL_KEY, SandboxClient, decode_output
 from coda.utils.path_utils import resolve_conf_path
 
 logger = logging.getLogger(__name__)
@@ -101,6 +101,8 @@ class K8sSandboxClient(SandboxClient):
         """
         if not image:
             raise ValueError("K8sSandboxClient.create() requires an image")
+        if self.closed:
+            raise RuntimeError("K8sSandboxClient is closed; not creating a pod")
 
         # Derive pod name from pod_manifest.metadata.generateName if set.
         generate_name = (
@@ -121,6 +123,7 @@ class K8sSandboxClient(SandboxClient):
         metadata.pop("generateName", None)
         metadata["name"] = pod_name
         metadata.setdefault("namespace", self.namespace)
+        metadata["labels"] = {**(metadata.get("labels") or {}), RUN_LABEL_KEY: RUN_ID}
         # inject image into the first container
         containers = manifest.setdefault("spec", {}).setdefault("containers", [{}])
         containers[0]["image"] = image
@@ -133,6 +136,7 @@ class K8sSandboxClient(SandboxClient):
             raise RuntimeError(
                 f"kubectl apply failed for pod {pod_name}: {result.stderr.strip()}"
             )
+        self._check_open(pod_name)
 
         # Wait for pod to be Running
         logger.info("Waiting for pod %s to be ready ...", pod_name)
@@ -221,6 +225,49 @@ class K8sSandboxClient(SandboxClient):
     def delete(self, sandbox_id: str, **kwargs) -> None:
         """Delete the identified pod."""
         self._force_delete(sandbox_id)
+
+    def delete_all(self) -> None:
+        """Delete every pod this process created, whatever state it is in."""
+        delete_cmd = self._kubectl(
+            [
+                "delete", "pod",
+                "--selector", RUN_LABEL,
+                "--namespace", self.namespace,
+                "--force",
+                "--grace-period=0",
+                "--wait=false",
+            ],
+            request_timeout=_KUBECTL_REQUEST_TIMEOUT,
+        )
+        last_stderr = ""
+        for attempt in range(1, _FORCE_DELETE_RETRIES + 1):
+            logger.info(
+                "Deleting pods labelled %s (attempt %d/%d)",
+                RUN_LABEL,
+                attempt,
+                _FORCE_DELETE_RETRIES,
+            )
+            result = subprocess.run(delete_cmd, capture_output=True, text=True)
+            if result.returncode == 0:
+                logger.info("Deleted %d pods labelled %s", result.stdout.count("deleted"), RUN_LABEL)
+                return
+
+            last_stderr = (result.stderr or "").strip()
+            logger.warning(
+                "Delete pods labelled %s failed (attempt %d/%d, rc=%d): %s",
+                RUN_LABEL,
+                attempt,
+                _FORCE_DELETE_RETRIES,
+                result.returncode,
+                last_stderr,
+            )
+            if attempt < _FORCE_DELETE_RETRIES:
+                time.sleep(_FORCE_DELETE_BACKOFF_SECONDS * attempt)
+
+        raise RuntimeError(
+            f"kubectl delete --selector {RUN_LABEL} failed after "
+            f"{_FORCE_DELETE_RETRIES} attempts: {last_stderr}"
+        )
 
     # ------------------------------------------------------------------
     # Helpers

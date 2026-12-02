@@ -31,6 +31,7 @@ from coda.agentflow.tokenizer_manager import (
 )
 from coda.agentflow.agent import get_agent_class
 from coda.agentflow.sandbox import SandboxClient, create_sandbox_client
+from coda.agentflow.sandbox.base import RUN_LABEL, close_and_delete_all
 from coda.agentflow.utils import CONTEXT_LENGTH_EXCEEDED, setup_sandbox
 from coda.reward import create_reward_fn
 
@@ -227,6 +228,8 @@ class AgentFlow:
             if self.ds_sandbox_clients[idx] is not None and max_concurrency > 0:
                 self._ds_sandbox_sems[idx] = asyncio.Semaphore(max_concurrency)
                 logger.info("[init] ds[%d] sandbox max_concurrency=%d", idx, max_concurrency)
+            if self.ds_sandbox_clients[idx] is not None:
+                logger.info("[init] ds[%d] sandboxes are labelled %s", idx, RUN_LABEL)
 
             # Agent
             if rollout_mode == _ROLLOUT_SINGLE_TURN:
@@ -375,6 +378,17 @@ class AgentFlow:
             await self._release_sandbox(trajectory_id)
         self.trajectory_store.clear()
         await self._resources.aclose()
+
+    def delete_all_sandboxes(self, timeout_seconds: float) -> None:
+        """Stop creating sandboxes and delete every one this process created or is creating.
+
+        Synchronous: it runs once, on the way out of the process.
+        """
+        clients = [client for client in self.ds_sandbox_clients.values() if client is not None]
+        if not clients:
+            logger.info("No sandboxes to delete.")
+            return
+        close_and_delete_all(clients, timeout_seconds)
 
     # -------------------------------------------------------------------------
     # Trajectory execution
