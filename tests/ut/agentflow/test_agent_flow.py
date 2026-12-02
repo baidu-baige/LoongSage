@@ -1604,3 +1604,16 @@ class TestExecuteSingleTurn:
             body = client.post.call_args.kwargs["json"]
 
         assert body["messages"] == [{"role": "user", "content": "mainline"}]
+
+
+# ---------------------------------------------------------------------------
+# delete_all_sandboxes (exit-time cleanup)
+# ---------------------------------------------------------------------------
+
+def test_delete_all_sandboxes_covers_every_data_source_client():
+    clients = {0: MagicMock(), 1: None, 2: MagicMock()}
+
+    with patch("coda.agentflow.agent_flow.close_and_delete_all") as cleanup:
+        AgentFlow.delete_all_sandboxes(MagicMock(ds_sandbox_clients=clients), timeout_seconds=7)
+
+    cleanup.assert_called_once_with([clients[0], clients[2]], 7)
