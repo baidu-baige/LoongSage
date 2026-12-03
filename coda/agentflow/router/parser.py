@@ -6,7 +6,6 @@ import gc
 import logging
 import uuid
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 from typing import Any, Literal
 
 import orjson
@@ -20,14 +19,6 @@ from sglang.srt.entrypoints.openai.serving_chat import (
 from sglang.srt.environ import envs
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.parser.reasoning_parser import ReasoningParser
-from sglang.srt.parser.template_detection import (
-    REASONING_PARSER_RULES,
-    TOOL_CALL_PARSER_RULES,
-    _architecture_auto_parsers,
-    build_detection_context,
-    detect_reasoning_pattern,
-    match_rules,
-)
 
 from coda.agentflow.multimodal import (
     ImageHashCache,
@@ -39,7 +30,11 @@ from coda.agentflow.multimodal import (
     has_images,
     replace_images_with_hashes,
 )
-from coda.agentflow.tokenizer_manager import DEEPSEEK_MODEL_FAMILIES, DEFAULT_THINK_TAGS
+from coda.agentflow.tokenizer_manager import (
+    DEEPSEEK_MODEL_FAMILIES,
+    DEFAULT_THINK_TAGS,
+    detect_parser_names,
+)
 from coda.agentflow.trajectory_store import (
     Segment,
     Trajectory,
@@ -81,63 +76,15 @@ _PARSER_DISABLED_VALUES: frozenset[str] = frozenset({"", "none", "false", "null"
 # on SGLANG_FORWARD_UNKNOWN_TOOLS to forward calls whose name is not in the list.
 _SENTINEL_TOOLS: list[Tool] = [Tool(type="function", function={"name": "_"})]
 
-# Parser fields SGLang's architecture-based detection can fill in.
-_PARSER_ATTRS = ("reasoning_parser", "tool_call_parser")
-
 # Tool-call parsers whose string parameters reach the tool verbatim. SGLang v0.5.23 strips
 # DeepSeek-V4.1 string parameters, dropping the leading/trailing newlines and indentation
 # that edit and write-file arguments depend on.
 _UNSTRIPPED_STRING_PARAM_TOOL_PARSERS = frozenset({"deepseekv41"})
 
 
-def _detect_parser_names_from_arch(model_path: str | None) -> tuple[str | None, str | None]:
-    """Ask SGLang which parsers match the architecture in the model's ``config.json``.
-
-    Reuses the fallback SGLang applies to models that ship no Jinja template, so parser
-    keys stay owned by SGLang instead of being hardcoded here. The helper only reads the
-    model-location fields off ``server_args``, so a plain namespace is enough.
-    """
-    if not model_path:
-        logger.warning("No model path available for architecture-based parser detection")
-        return None, None
-    stub = SimpleNamespace(
-        model_path=model_path,
-        trust_remote_code=True,
-        revision=None,
-        model_config_parser="auto",
-    )
-    try:
-        detected = _architecture_auto_parsers(stub, _PARSER_ATTRS)
-    except Exception as exc:  # unreadable config.json, unknown model_type, ...
-        logger.warning(
-            "Architecture-based parser detection failed for %s: %s", model_path, exc
-        )
-        return None, None
-    return detected.get("reasoning_parser"), detected.get("tool_call_parser")
-
-
 def _needs_detection(config: str | bool | None) -> bool:
     """``None`` (unset) and ``True`` mean "auto-detect"."""
     return config is None or config is True
-
-
-def _detect_parser_names(tokenizer: Any) -> tuple[str | None, str | None]:
-    """Auto-detect ``(reasoning, tool_call)`` parser keys, mirroring SGLang's ``auto``.
-
-    Same two stages as SGLang's ``resolve_auto_parsers``: match the Jinja chat template
-    plus the tokenizer vocabulary first, then fall back to the model architecture for
-    models that ship no template at all (DeepSeek-V4, whose wrapper replaces
-    ``apply_chat_template`` with the official encoder).
-    """
-    template = getattr(tokenizer, "chat_template", None)
-    force_reasoning, reasoning_config = detect_reasoning_pattern(template)
-    ctx = build_detection_context(template, tokenizer, reasoning_config, force_reasoning)
-    if ctx is None:
-        return _detect_parser_names_from_arch(getattr(tokenizer, "name_or_path", None))
-    return (
-        match_rules(ctx, REASONING_PARSER_RULES, "reasoning parser"),
-        match_rules(ctx, TOOL_CALL_PARSER_RULES, "tool-call parser"),
-    )
 
 
 def _special_token_strings(tokenizer: Any) -> set[str]:
@@ -493,7 +440,7 @@ class TrajectoryParser:
         # Auto-detection reads the chat template + tokenizer vocab (or the model config
         # when there is no template), so only pay for it when a parser is left unset.
         if _needs_detection(reasoning_parser) or _needs_detection(tool_call_parser):
-            detected_reasoning, detected_tool_call = _detect_parser_names(
+            detected_reasoning, detected_tool_call = detect_parser_names(
                 getattr(tokenizer_manager, "tokenizer", None)
             )
         else:
