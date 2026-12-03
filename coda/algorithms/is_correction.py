@@ -99,8 +99,7 @@ def apply_is_correction(
         num_tokens += mask_i.sum()
         if mask_i.any():
             num_seqs += 1
-        active = mask_i.bool()
-        ratio = torch.where(active, old_lp - rollout_lp, 0.0)
+        ratio = old_lp - rollout_lp
         sum_abs_log_prob_diff = (ratio.abs() * mask_i).sum()
         ratio_safe = torch.clamp(ratio, min=-20.0, max=20.0)
         per_token_kl = (torch.exp(ratio_safe) - ratio_safe - 1.0) * mask_i

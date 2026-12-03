@@ -320,7 +320,7 @@ class K3Policy(LogProbKLPolicy):
         s_cat = torch.cat(student_lp)
         t_cat = torch.cat(teacher_lp)
 
-        ratio = t_cat - s_cat
+        ratio = torch.clamp(t_cat - s_cat, min=-20.0, max=20.0)
         kl_cat = torch.exp(ratio) - ratio - 1.0
         per_token_kl = list(kl_cat.split(lengths))
         return per_token_kl, {}
