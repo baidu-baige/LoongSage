@@ -43,6 +43,8 @@ def _ds_bucket() -> dict:
         "group_all_correct": 0,
         "group_all_wrong": 0,
         # Custom "metric/<spec>" trajectory metadata: spec -> per-trajectory values.
+        "counters": {},
+        # Other custom metadata: spec -> per-trajectory values for generic reductions.
         "extra": {},
     }
 
@@ -91,11 +93,10 @@ def _accumulate_ds_metrics(bucket: dict, traj_group: TrajectoryGroup, data_sourc
         compaction_events = (num_compact_segments + 1) // 2
         bucket["compactions_per_trajectory"].append(compaction_events)
 
-        for spec, value in eval_utils.metadata_metrics(t.metadata).items():
-            bucket["extra"].setdefault(spec, []).append(value)
+        eval_utils.accumulate_metadata_metrics(bucket["extra"], bucket["counters"], t.metadata)
 
 
-def _summary_metrics(bucket: dict, key_prefix: str) -> dict[str, float]:
+def _summary_metrics(bucket: dict, key_prefix: str) -> dict[str, int | float]:
     """Summarize one bucket into ``{key_prefix}<metric>`` reward / turn / response stats.
 
     Every statistic is scoped to the given bucket, so the caller controls the scope by
@@ -107,7 +108,7 @@ def _summary_metrics(bucket: dict, key_prefix: str) -> dict[str, float]:
     globally only, by the caller.
     """
     n = len(bucket["rewards"])
-    summary: dict[str, float] = {}
+    summary: dict[str, int | float] = {}
     if n > 0:
         for name, field in (("reward", "rewards"),
                             ("response_length", "response_len"),
@@ -124,7 +125,7 @@ def _summary_metrics(bucket: dict, key_prefix: str) -> dict[str, float]:
             sum(1 for v in bucket["compactions_per_trajectory"] if v > 0) / n
         )
         summary[f"{key_prefix}compaction_count"] = sum(bucket["compactions_per_trajectory"])
-        for name, value in eval_utils.reduce_metadata_metrics(bucket["extra"]).items():
+        for name, value in eval_utils.summarize_metadata_metrics(bucket["extra"], bucket["counters"]).items():
             summary[f"{key_prefix}{name}"] = value
 
     group_total = bucket["group_total"]

@@ -311,6 +311,102 @@ class TestPreProcess:
 class TestStatMetrics:
     """Tests for RolloutSampler._stat_metrics method."""
 
+    @pytest.mark.parametrize("prefix", ["rollout/", "rollout_per_ds/ds0_", "eval/ds0_"])
+    def test_metadata_count_metrics_keep_integer_types(self, prefix):
+        from coda.controller.rollout_sampler import RolloutSampler
+        from coda.utils.eval_utils import compute_eval_metrics
+
+        config = make_minimal_config()
+        config.data_sources.append(copy.deepcopy(config.data_sources[0]))
+        group = create_test_trajectory_group("prompt_0", num_trajectories=2)
+        for i, traj in enumerate(group.trajectories):
+            traj.metadata.update({
+                "metric/sum/swe_submitted": 1,
+                "metric/sum/swe_empty_patch": i,
+                "metric/sum/swe_format_errors": 2 - i,
+                "metric/sum/swe_cmd_timeouts": 2 * i,
+                "metric/sum/r2e_assets_modified": i,
+                "metric/mean/swe_step_limit": float(i),
+            })
+        if prefix.startswith("eval/"):
+            metrics = compute_eval_metrics([group])
+        else:
+            sampler = RolloutSampler(config, Mock(), Mock())
+            sampler._stat_metrics(group, step=0)
+            metrics = sampler.metrics[0]
+
+        for name, expected in {
+            "swe_submitted_sum": 2,
+            "swe_empty_patch_sum": 1,
+            "swe_format_errors_sum": 3,
+            "swe_cmd_timeouts_sum": 2,
+            "r2e_assets_modified_sum": 1,
+            "parser_metric_unknown_sum": 0,
+        }.items():
+            assert metrics[prefix + name] == expected
+            assert type(metrics[prefix + name]) is int
+        assert metrics[prefix + "swe_step_limit_mean"] == 0.5
+        assert type(metrics[prefix + "swe_step_limit_mean"]) is float
+
+    @pytest.mark.parametrize("prefix", ["rollout/", "rollout_per_ds/ds0_", "eval/ds0_"])
+    def test_metadata_parse_errors_keep_valid_metrics(self, prefix):
+        from coda.controller.rollout_sampler import RolloutSampler
+        from coda.utils.eval_utils import compute_eval_metrics
+
+        config = make_minimal_config()
+        config.data_sources.append(copy.deepcopy(config.data_sources[0]))
+        groups = [create_test_trajectory_group(f"prompt_{i}", num_trajectories=2) for i in range(2)]
+        for group in groups:
+            for traj in group.trajectories:
+                traj.metadata.update({
+                    "metric/sum/swe_submitted": 1,
+                    "metric/sum,total/bad": 1,
+                })
+        if prefix.startswith("eval/"):
+            metrics = compute_eval_metrics(groups)
+        else:
+            sampler = RolloutSampler(config, Mock(), Mock())
+            for group in groups:
+                sampler._stat_metrics(group, step=0)
+            metrics = sampler.metrics[0]
+
+        assert metrics[prefix + "swe_submitted_sum"] == 4
+        # One failing spec in this scope, not four trajectories or repeated summaries.
+        assert metrics[prefix + "parser_metric_unknown_sum"] == 1
+        assert type(metrics[prefix + "parser_metric_unknown_sum"]) is int
+        assert prefix + "bad_sum" not in metrics
+        assert prefix + "bad_mean" not in metrics
+
+    def test_step_counters_increment_without_summing_snapshots(self):
+        from coda.controller.rollout_sampler import RolloutSampler, _summary_metrics
+
+        config = make_minimal_config()
+        config.data_sources.append(copy.deepcopy(config.data_sources[0]))
+        sampler = RolloutSampler(config, Mock(), Mock())
+        key = "metric/sum/swe_submitted"
+        for i, ds_index in enumerate([0, 0, 1], start=1):
+            group = create_test_trajectory_group(f"prompt_{i}", num_trajectories=1, ds_index=ds_index)
+            group.trajectories[0].metadata[key] = 1
+            sampler._stat_metrics(group, step=0)
+            assert sampler.metrics[0]["counters"][key] == i
+            assert type(sampler.metrics[0]["counters"][key]) is int
+            assert sampler.metrics[0]["rollout/swe_submitted_sum"] == i
+            assert "sum/swe_submitted" not in sampler.metrics[0]["extra"]
+
+        assert sampler.metrics[0]["per_ds"][0]["counters"][key] == 2
+        assert sampler.metrics[0]["per_ds"][1]["counters"][key] == 1
+        before = dict(sampler.metrics[0]["counters"])
+        for _ in range(2):
+            assert _summary_metrics(sampler.metrics[0], "rollout/")["rollout/swe_submitted_sum"] == 3
+            assert sampler.metrics[0]["counters"] == before
+
+        next_group = create_test_trajectory_group("next_step", num_trajectories=1)
+        next_group.trajectories[0].metadata[key] = 0
+        sampler._stat_metrics(next_group, step=1)
+        assert 0 not in sampler.metrics
+        assert sampler.metrics[1]["counters"][key] == 0
+        assert sampler.metrics[1]["rollout/swe_submitted_sum"] == 0
+
     def test_stat_metrics_initializes_step(self):
         """Test _stat_metrics initializes metrics dict for a new step."""
         from coda.controller.rollout_sampler import RolloutSampler
