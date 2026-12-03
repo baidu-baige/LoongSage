@@ -161,6 +161,7 @@ Agent 侧的 Router 与 tokenizer，以及 trajectory dump 等框架级能力。
 | 参数 | 默认 | 说明 | 约束 |
 | --- | --- | --- | --- |
 | `agentflow.dump_trajectory_path` | `""` | 非空时把每条 trajectory dump 到该目录，用于事后回放/分析。开启 `reward.group_rm` 的数据源还会把组级打分结果追加到 `group_rm.jsonl`，见 [组级打分](custom-reward.md)。 | — |
+| `agentflow.sandbox_cleanup_timeout_seconds` | `60` | Trainer 退出（正常结束、异常或 SIGTERM/SIGINT）时删除存活 sandbox 的最长等待时间（秒），包括仍在创建中的 sandbox。按本次运行的 label（`loongsage.sandbox/run-id=<id>`，启动日志中打印）批量删除；超时未完成时可凭该 label 手工清理。 | — |
 | `agentflow.router.ip` | `""` | Router 监听 IP。为空时运行期自动解析本机路由 IP。 | 通常无需手动配置。 |
 | `agentflow.router.port` | `0` | Router 监听端口。`0` 表示运行期自动分配。 | — |
 | `agentflow.router.accumulate_reasoning` | `true` | 多轮对话中把 reasoning tokens 一并累积到上下文。 | 关闭时思考内容只在当轮生效。 |

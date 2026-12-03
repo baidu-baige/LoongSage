@@ -7,7 +7,7 @@ import shlex
 import subprocess
 from typing import Any
 
-from coda.agentflow.sandbox.base import SandboxClient, decode_output
+from coda.agentflow.sandbox.base import RUN_LABEL, SandboxClient, decode_output
 from coda.agentflow.sandbox import register_sandbox
 
 logger = logging.getLogger(__name__)
@@ -78,15 +78,18 @@ class DockerSandboxClient(SandboxClient):
         image = kwargs.get("image") or self.image
         if not image:
             raise ValueError("DockerSandboxClient.create() requires an image")
+        if self.closed:
+            raise RuntimeError("DockerSandboxClient is closed; not creating a container")
 
         logger.info(f"Starting Docker container: {image}")
         result = subprocess.run(
-            ["docker", "run", "--rm", "-d", image, "sleep", "infinity"],
+            ["docker", "run", "--rm", "-d", "--label", RUN_LABEL, image, "sleep", "infinity"],
             capture_output=True,
             text=True,
             check=True,
         )
         sandbox_id = result.stdout.strip()
+        self._check_open(sandbox_id)
         logger.info(f"Container started: {sandbox_id[:12]}")
 
         # Create /root/.venv symlink so tool scripts with #!/root/.venv/bin/python
@@ -162,3 +165,14 @@ class DockerSandboxClient(SandboxClient):
         """Stop and remove the identified container."""
         logger.info(f"Removing container {sandbox_id[:12]}")
         subprocess.run(["docker", "rm", "-f", sandbox_id], capture_output=True)
+
+    def delete_all(self) -> None:
+        """Remove every container this process started."""
+        listed = subprocess.run(
+            ["docker", "ps", "-aq", "--filter", f"label={RUN_LABEL}"],
+            capture_output=True, text=True, check=True,
+        )
+        container_ids = listed.stdout.split()
+        if container_ids:
+            subprocess.run(["docker", "rm", "-f", *container_ids], capture_output=True, text=True, check=True)
+        logger.info("Removed %d containers labelled %s", len(container_ids), RUN_LABEL)

@@ -51,9 +51,9 @@ data_source:
     shell_prefix: "source /root/.bashrc >/dev/null 2>&1 || true; export PATH=/testbed/.venv/bin:/opt/miniconda3/envs/testbed/bin:/root/.local/bin:$PATH; "
   reward:
     name: r2e_gym
-  num_prompts_per_step: 16
+  num_prompts_per_step: 32
   num_trajectories_per_prompt: 8
-  max_response_len_per_trajectory: 40960
+  max_response_len_per_trajectory: 20480
 
 rollout:
   retry_limit: 5
@@ -85,6 +85,7 @@ trainer:
   mini_batch_size: 128
   use_dynamic_batch_size: true
   max_tokens_per_gpu: 20480
+  save_freq: 10
 
 megatron:
   model:
