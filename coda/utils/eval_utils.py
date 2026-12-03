@@ -23,21 +23,38 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 METADATA_METRIC_PREFIX = "metric/"
+SWE_SUM_COUNTER_KEYS = frozenset({
+    "metric/sum/swe_submitted",
+    "metric/sum/swe_empty_patch",
+    "metric/sum/swe_format_errors",
+    "metric/sum/swe_cmd_timeouts",
+    "metric/sum/r2e_assets_modified",
+})
 METADATA_METRIC_REDUCERS = {
     "mean": lambda xs: sum(xs) / len(xs),
     "min": min,
     "max": max,
+    "sum": sum,
 }
 
 
-def metadata_metrics(metadata: dict | None) -> dict[str, float]:
-    """Numeric trajectory metadata keyed ``metric/<spec>`` as ``{spec: value}``."""
-    return {k[len(METADATA_METRIC_PREFIX):]: float(v) for k, v in (metadata or {}).items()
+def metadata_metrics(metadata: dict | None) -> dict[str, int | float]:
+    """Numeric ``metric/<spec>`` metadata as ``{spec: value}``, preserving int/float types."""
+    return {k[len(METADATA_METRIC_PREFIX):]: v for k, v in (metadata or {}).items()
             if k.startswith(METADATA_METRIC_PREFIX) and isinstance(v, (int, float))}
 
 
 def _parse_metric_spec(spec: str) -> tuple[str, list[str]]:
-    """``"x"`` -> ``("x", ["mean"])``; ``"min,max/x"`` -> ``("x", ["min", "max"])``."""
+    """Parse a metric spec (without ``metric/``) into its name and reductions.
+
+    ``"x"`` -> ``("x", ["mean"])``; ``"sum/x"`` -> ``("x", ["sum"])``.
+    Comma-separated known reductions are deduplicated in order. Entirely unknown
+    prefixes stay part of the name for compatibility; mixing known and unknown
+    reductions raises ValueError, counted and skipped by reduce_metadata_metrics.
+
+    ``sum`` totals the values over the reduction scope (one rollout step, or one eval
+    round of a dataset), so a 0/1 flag reports how many trajectories set it.
+    """
     head, sep, name = spec.partition("/")
     if sep and name:
         reductions = [r.strip() for r in head.split(",") if r.strip()]
@@ -51,15 +68,60 @@ def _parse_metric_spec(spec: str) -> tuple[str, list[str]]:
     return spec, ["mean"]
 
 
-def reduce_metadata_metrics(values_by_spec: dict[str, list[float]]) -> dict[str, float]:
-    """Reduce ``{spec: values}`` into ``{<name>_<reduction>: value}``."""
-    out: dict[str, float] = {}
+def reduce_metadata_metrics(values_by_spec: dict[str, list[int | float]]) -> dict[str, int | float]:
+    """Reduce metrics; integer sums stay int, other reductions keep float outputs.
+
+    Float-valued sums remain float rather than truncating non-count metrics.
+    Invalid specs are skipped and counted in the reserved integer diagnostic
+    ``parser_metric_unknown_sum`` (one per failing spec in this reduction scope).
+    """
+    out: dict[str, int | float] = {}
+    parser_metric_unknown = 0
     for spec, values in values_by_spec.items():
         if not values:
             continue
-        name, reductions = _parse_metric_spec(spec)
+        try:
+            name, reductions = _parse_metric_spec(spec)
+        except ValueError as exc:
+            parser_metric_unknown += 1
+            logger.warning("Skipping invalid metadata metric: %s", exc)
+            continue
         for r in reductions:
-            out[f"{name}_{r}"] = float(METADATA_METRIC_REDUCERS[r](values))
+            value = METADATA_METRIC_REDUCERS[r](values)
+            out[f"{name}_{r}"] = value if r == "sum" else float(value)
+    # Framework diagnostic wins over any user-supplied metric with the same name.
+    out["parser_metric_unknown_sum"] = parser_metric_unknown
+    return out
+
+
+def accumulate_metadata_metrics(
+    values_by_spec: dict[str, list[int | float]],
+    counters: dict[str, int | float],
+    metadata: dict | None,
+) -> None:
+    """Increment bucket-owned SWE counters; collect other specs for generic reduction.
+
+    Trajectory fields keep their original metric/sum/... names. The corresponding
+    bucket fields are running totals, not lists of per-trajectory values.
+    """
+    for spec, value in metadata_metrics(metadata).items():
+        key = f"{METADATA_METRIC_PREFIX}{spec}"
+        if key in SWE_SUM_COUNTER_KEYS:
+            counters.setdefault(key, 0)
+            counters[key] += value
+        else:
+            values_by_spec.setdefault(spec, []).append(value)
+
+
+def summarize_metadata_metrics(
+    values_by_spec: dict[str, list[int | float]],
+    counters: dict[str, int | float],
+) -> dict[str, int | float]:
+    """Read SWE counter snapshots directly, without summing them a second time."""
+    out = reduce_metadata_metrics(values_by_spec)
+    prefix = "metric/sum/"
+    for key, value in counters.items():
+        out[f"{key[len(prefix):]}_sum"] = value
     return out
 
 
@@ -121,7 +183,7 @@ def _dataset_metrics(label: str, group_rewards: list[list[float]]) -> dict[str, 
     return metrics
 
 
-def compute_eval_metrics(eval_traj_groups: list[TrajectoryGroup]) -> dict[str, float]:
+def compute_eval_metrics(eval_traj_groups: list[TrajectoryGroup]) -> dict[str, int | float]:
     """Compute flat ``eval/...`` metrics from the eval trajectory groups of one round.
 
     Groups are bucketed by ``ds_index`` (the training source each eval set was derived
@@ -138,7 +200,7 @@ def compute_eval_metrics(eval_traj_groups: list[TrajectoryGroup]) -> dict[str, f
     for g in eval_traj_groups:
         ds_index_to_traj_groups[g.trajectories[0].ds_index].append(g)
 
-    metrics: dict[str, float] = {}
+    metrics: dict[str, int | float] = {}
     mean_values: list[float] = []
     for ds_index, traj_groups in sorted(ds_index_to_traj_groups.items()):
         # ds_index is a data source's only identity: dataset.name denotes a data format
@@ -146,13 +208,13 @@ def compute_eval_metrics(eval_traj_groups: list[TrajectoryGroup]) -> dict[str, f
         label = f"ds{ds_index}"
         group_rewards = [[float(t.reward or 0.0) for t in g.trajectories] for g in traj_groups]
         ds_metrics = _dataset_metrics(label, group_rewards)
-        # Custom "metric/<spec>" trajectory metadata.
-        extra: dict[str, list[float]] = defaultdict(list)
+        # Dataset-local cumulative SWE counters and generic metadata values.
+        extra: dict[str, list[int | float]] = defaultdict(list)
+        counters: dict[str, int | float] = {}
         for g in traj_groups:
             for t in g.trajectories:
-                for spec, value in metadata_metrics(t.metadata).items():
-                    extra[spec].append(value)
-        for name, value in reduce_metadata_metrics(extra).items():
+                accumulate_metadata_metrics(extra, counters, t.metadata)
+        for name, value in summarize_metadata_metrics(extra, counters).items():
             ds_metrics[f"eval/{label}_{name}"] = value
         metrics.update(ds_metrics)
         # Datasets with no samples report count=0; averaging their mean would
