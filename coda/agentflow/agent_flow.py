@@ -42,8 +42,6 @@ logger = logging.getLogger(__name__)
 
 _ROLLOUT_SINGLE_TURN = "single_turn"
 _ROLLOUT_MULTI_TURN = "multi_turn"
-_RETRY_BACKOFF_SECONDS = 2.0
-_RETRY_BACKOFF_MAX_SECONDS = 20.0
 
 
 def get_rollout_mode(ds_unit) -> str:
@@ -478,14 +476,6 @@ class AgentFlow:
                         self._dump_trajectory(attempt_traj, dump_path)
                     await self._emit_terminal_trajectory(attempt_traj)
                     return Reward(final_reward=0.0, is_valid=False)
-                delay = min(
-                    _RETRY_BACKOFF_SECONDS * (local_retry_idx + 1), _RETRY_BACKOFF_MAX_SECONDS
-                )
-                logger.info(
-                    "[%s] retrying in %.0fs after attempt %d/%d",
-                    traj.trajectory_id, delay, local_retry_idx + 1, self.retry_limit,
-                )
-                await asyncio.sleep(delay)
             # else: _execute_*_turn returned successfully without raising exception — process the reward.
             else:
                 terminal_traj = self._post_process_reward(traj.trajectory_id, attempt_id, reward)

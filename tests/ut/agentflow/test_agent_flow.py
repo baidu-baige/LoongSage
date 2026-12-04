@@ -322,7 +322,6 @@ class TestRunTrajectory:
         mock_emit.assert_not_called()
 
     @pytest.mark.asyncio
-    @patch("coda.agentflow.agent_flow._RETRY_BACKOFF_SECONDS", 0.0)  # no real sleeping in the test
     async def test_retry_on_failure(self):
         """_run_trajectory should retry up to retry_limit times on exception."""
         af = _make_agent_flow(retry_limit=3)
@@ -353,7 +352,6 @@ class TestRunTrajectory:
         ]
 
     @pytest.mark.asyncio
-    @patch("coda.agentflow.agent_flow._RETRY_BACKOFF_SECONDS", 0.0)  # no real sleeping in the test
     async def test_all_retries_exhausted_returns_zero(self):
         """When every attempt fails, _run_trajectory returns Reward(0, invalid)."""
         af = _make_agent_flow(retry_limit=2)
