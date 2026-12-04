@@ -10,7 +10,7 @@ from coda.agentflow.agent_worker import (  # noqa: E402
     AgentWorker,
     AttemptRequest,
     AttemptResult,
-    _DataSourceContext,
+    DataSourceContext,
     forwarded_env_vars,
 )
 from coda.reward.reward import Reward  # noqa: E402
@@ -59,8 +59,8 @@ class _HangingAgent(_FakeAgent):
 
 
 def _worker(agent_cls) -> AgentWorker:
-    worker = AgentWorker(ds_configs={0: {}}, max_concurrency=4)
-    worker._contexts[0] = _DataSourceContext(
+    worker = AgentWorker(ds_configs={0: {}}, max_concurrency=4, run_id="driver-run-id")
+    worker._contexts[0] = DataSourceContext(
         agent_class=agent_cls, reward_fn=object(), sandbox_client=None, agent_cfg={},
     )
     return worker
@@ -162,6 +162,169 @@ def test_cancel_leaves_driver_sandbox_to_the_driver():
     assert client.deleted == []
 
 
+class _FakeRef:
+    """Awaitable standing in for a Ray ObjectRef; resolves when the test says so."""
+
+    def __init__(self):
+        self.done = asyncio.Event()
+        self.error = None
+        self.awaits = 0
+
+    def __await__(self):
+        self.awaits += 1
+        yield from self.done.wait().__await__()
+        if self.error is not None:
+            raise self.error
+        return AttemptResult(sandbox_id="sandbox-from-driver")
+
+    def resolve(self):
+        self.done.set()
+
+
+class _WorkerHandle:
+    """Fake actor handle: records the refs it hands back."""
+
+    def __init__(self):
+        self.refs = []
+        self.run_attempt = self
+
+    def remote(self, request):
+        ref = _FakeRef()
+        self.refs.append(ref)
+        return ref
+
+
+def _bare_pool(num_workers):
+    """An AgentWorkerPool with fake workers, bypassing Ray actor creation."""
+    from coda.agentflow.agent_worker import AgentWorkerPool
+
+    pool = AgentWorkerPool.__new__(AgentWorkerPool)
+    pool._num_workers = num_workers
+    pool._workers = [_WorkerHandle() for _ in range(num_workers)]
+    pool._inflight = [0] * num_workers
+    return pool
+
+
+def test_dispatch_prefers_the_worker_with_fewest_attempts():
+    async def scenario():
+        pool = _bare_pool(3)
+        workers = pool._workers
+        tasks = [asyncio.ensure_future(pool.run_attempt(_request())) for _ in range(3)]
+        await asyncio.sleep(0)
+        assert [len(w.refs) for w in workers] == [1, 1, 1]
+
+        workers[1].refs[0].resolve()
+        await tasks[1]
+
+        # Round-robin would hand the fourth attempt to worker 0 again.
+        fourth = asyncio.ensure_future(pool.run_attempt(_request()))
+        await asyncio.sleep(0)
+        assert [len(w.refs) for w in workers] == [1, 2, 1]
+
+        for worker in workers:
+            for ref in worker.refs:
+                ref.resolve()
+        await asyncio.gather(*tasks, fourth)
+
+    asyncio.run(scenario())
+
+
+def test_inflight_count_is_released_on_success_and_failure():
+    async def scenario():
+        pool = _bare_pool(1)
+        worker = pool._workers[0]
+
+        ok = asyncio.ensure_future(pool.run_attempt(_request()))
+        await asyncio.sleep(0)
+        worker.refs[0].resolve()
+        await ok
+        assert pool._inflight == [0]
+
+        bad = asyncio.ensure_future(pool.run_attempt(_request()))
+        await asyncio.sleep(0)
+        worker.refs[1].error = ValueError("boom")
+        worker.refs[1].resolve()
+        with pytest.raises(ValueError, match="boom"):
+            await bad
+        assert pool._inflight == [0]
+
+    asyncio.run(scenario())
+
+
+def test_cancel_does_not_wait_when_driver_owns_sandbox(monkeypatch):
+    monkeypatch.setattr(ray, "cancel", lambda ref: None)
+
+    async def scenario():
+        pool = _bare_pool(1)
+        request = _request(sandbox_id="sandbox-from-driver")
+        task = asyncio.ensure_future(pool.run_attempt(request))
+        await asyncio.sleep(0)
+        task.cancel()
+        pool._workers[0].refs[0].resolve()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pool._workers[0].refs[0].awaits == 1  # no cleanup wait
+        assert pool._inflight == [0]
+
+    asyncio.run(scenario())
+
+
+def test_cancel_waits_for_worker_owned_sandbox_cleanup(monkeypatch):
+    monkeypatch.setattr(ray, "cancel", lambda ref: None)
+
+    async def scenario():
+        pool = _bare_pool(1)
+        task = asyncio.ensure_future(pool.run_attempt(_request(sandbox_id=None)))
+        await asyncio.sleep(0)
+        task.cancel()
+        pool._workers[0].refs[0].resolve()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pool._workers[0].refs[0].awaits == 2  # waited for cleanup
+        assert pool._inflight == [0]
+
+    asyncio.run(scenario())
+
+
+def test_worker_builds_sandbox_clients_with_the_driver_run_id(monkeypatch):
+    from types import SimpleNamespace
+
+    from coda.agentflow import agent_worker as mod
+
+    seen = {}
+    monkeypatch.setattr(mod, "get_agent_class", lambda name: object)
+    monkeypatch.setattr(mod, "create_reward_fn", lambda cfg: object())
+    monkeypatch.setattr(mod, "create_sandbox_client", lambda cfg: seen.update(cfg) or None)
+    ds_cfg = SimpleNamespace(
+        agent={"name": "mini-swe"},
+        sandbox={"type": "k8s", "max_concurrency": 8},
+        reward={},
+    )
+
+    AgentWorker({0: ds_cfg}, max_concurrency=4, run_id="driver-run-id")._context(0)
+
+    assert seen == {"type": "k8s", "run_id": "driver-run-id"}
+
+
+def test_pool_hands_the_driver_run_id_to_every_worker(monkeypatch):
+    from coda.agentflow import agent_worker as mod
+
+    seen = []
+
+    class _WorkerCls:
+        def options(self, **kwargs):
+            return self
+
+        def remote(self, ds_configs, max_concurrency, run_id):
+            seen.append(run_id)
+
+    monkeypatch.setattr(ray, "remote", lambda cls: _WorkerCls())
+
+    mod.AgentWorkerPool(ds_configs={}, num_workers=2, max_concurrency=4)
+
+    assert seen == [mod.RUN_ID, mod.RUN_ID]
+
+
 def test_forwarded_env_forwards_only_pythonpath(monkeypatch):
     monkeypatch.setenv("MYSANDBOX_TOKEN", "secret")
     monkeypatch.setenv("UNRELATED_VAR", "x")
@@ -228,7 +391,7 @@ def test_pool_uses_default_yaml_values(monkeypatch):
     created = {}
 
     class _RecordingPool:
-        def __init__(self, ds_configs, num_workers, max_concurrency, cancel_timeout_seconds):
+        def __init__(self, ds_configs, num_workers, max_concurrency):
             created.update(num_workers=num_workers, max_concurrency=max_concurrency)
 
         def shutdown(self):

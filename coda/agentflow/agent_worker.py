@@ -24,6 +24,7 @@ import ray
 
 from coda.agentflow.agent import get_agent_class
 from coda.agentflow.sandbox import create_sandbox_client
+from coda.agentflow.sandbox.base import RUN_ID
 from coda.reward import create_reward_fn
 from coda.reward.reward import Reward
 
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 # forwarded through runtime_env. PYTHONPATH is forwarded because workers import the
 # same tree as the driver.
 _FORWARDED_ENV_KEYS = ("PYTHONPATH",)
+_CANCEL_TIMEOUT_SECONDS = 60.0
 
 
 @dataclass
@@ -59,13 +61,38 @@ class AttemptResult:
 
 
 @dataclass
-class _DataSourceContext:
-    """Per-data-source objects rebuilt once inside a worker."""
+class DataSourceContext:
+    """Per-data-source objects rebuilt from config by the driver or a worker."""
 
-    agent_class: Any
+    agent_class: Any | None
     reward_fn: Any
     sandbox_client: Any
     agent_cfg: dict[str, Any] = field(default_factory=dict)
+
+
+def build_data_source_context(ds_cfg: Any, *, run_id: str | None = None) -> DataSourceContext:
+    """Build a data source's agent class, reward function and sandbox client.
+
+    The driver and each worker build these from the same config instead of pickling
+    driver-owned instances: sandbox clients and reward functions are stateless (a few
+    strings plus lazily created HTTP calls), so rebuilding is cheaper and safer. One
+    helper keeps the two paths from drifting when a config field is added.
+
+    ``run_id`` overrides the label the client stamps on the sandboxes it creates, so
+    an agent worker labels them with the driver's id.
+    """
+    agent_cfg = dict(ds_cfg.agent)
+    sandbox_config = dict(ds_cfg.sandbox)
+    sandbox_config.pop("max_concurrency")
+    if run_id is not None:
+        sandbox_config["run_id"] = run_id
+    agent_name = agent_cfg.get("name")
+    return DataSourceContext(
+        agent_class=get_agent_class(agent_name) if agent_name else None,
+        reward_fn=create_reward_fn(ds_cfg.reward),
+        sandbox_client=create_sandbox_client(sandbox_config),
+        agent_cfg=agent_cfg,
+    )
 
 
 def forwarded_env_vars() -> dict[str, str]:
@@ -82,26 +109,21 @@ class AgentWorker:
     rebuilding is cheaper and safer than pickling driver-owned instances.
     """
 
-    def __init__(self, ds_configs: dict[int, Any], max_concurrency: int) -> None:
+    def __init__(self, ds_configs: dict[int, Any], max_concurrency: int, run_id: str) -> None:
         self._ds_configs = ds_configs
-        self._contexts: dict[int, _DataSourceContext] = {}
+        self._contexts: dict[int, DataSourceContext] = {}
         self._max_concurrency = int(max_concurrency)
+        # The driver's run id: sandboxes created here must carry the label the
+        # driver's exit-time sweep looks for. Required, since this process's own
+        # RUN_ID would be a different one.
+        self._run_id = run_id
         self._executor_expanded = False
 
-    def _context(self, ds_index: int) -> _DataSourceContext:
+    def _context(self, ds_index: int) -> DataSourceContext:
         """Return (and cache) the agent class, reward function and sandbox client."""
         if (context := self._contexts.get(ds_index)) is not None:
             return context
-        ds_cfg = self._ds_configs[ds_index]
-        agent_cfg = dict(ds_cfg.agent)
-        sandbox_config = dict(ds_cfg.sandbox)
-        sandbox_config.pop("max_concurrency")
-        context = _DataSourceContext(
-            agent_class=get_agent_class(agent_cfg["name"]),
-            reward_fn=create_reward_fn(ds_cfg.reward),
-            sandbox_client=create_sandbox_client(sandbox_config),
-            agent_cfg=agent_cfg,
-        )
+        context = build_data_source_context(self._ds_configs[ds_index], run_id=self._run_id)
         self._contexts[ds_index] = context
         return context
 
@@ -164,30 +186,33 @@ class AgentWorkerPool:
         ds_configs: dict[int, Any],
         num_workers: int,
         max_concurrency: int,
-        cancel_timeout_seconds: float,
     ) -> None:
         self._ds_configs = ds_configs
         self._num_workers = int(num_workers)
         self._max_concurrency = int(max_concurrency)
-        self._cancel_timeout_seconds = float(cancel_timeout_seconds)
         self._worker_cls = ray.remote(AgentWorker).options(
             runtime_env={"env_vars": forwarded_env_vars()}
         )
         self._workers = [self._new_worker() for _ in range(self._num_workers)]
-        self._next = 0
+        self._inflight = [0] * self._num_workers
         logger.info(
             "[init] agent worker pool: workers=%d max_concurrency=%d",
             self._num_workers, self._max_concurrency,
         )
 
     def _new_worker(self):
-        """Create one worker actor."""
-        return self._worker_cls.remote(self._ds_configs, self._max_concurrency)
+        """Create one worker actor that labels its sandboxes with the driver's run id."""
+        return self._worker_cls.remote(self._ds_configs, self._max_concurrency, RUN_ID)
 
     def _claim_worker(self) -> tuple[int, Any]:
-        """Return the next worker in round-robin order."""
-        index = self._next % self._num_workers
-        self._next += 1
+        """Return the worker with the fewest attempts in flight.
+
+        Round-robin keeps sending work to a worker that is already running a
+        straggler while its peers sit idle. Ties go to the lowest index, so an idle
+        pool still spreads attempts evenly.
+        """
+        index = min(range(self._num_workers), key=self._inflight.__getitem__)
+        self._inflight[index] += 1
         return index, self._workers[index]
 
     async def run_attempt(self, request: AttemptRequest) -> AttemptResult:
@@ -195,28 +220,39 @@ class AgentWorkerPool:
 
         A dead worker is replaced and the attempt reported as failed, so the driver's
         existing per-trajectory retry handles it. On cancellation the remote task is
-        cancelled and briefly waited on, giving the agent's cleanup a chance to release
-        its sandbox before the driver moves on.
+        cancelled and, when the worker created the sandbox itself, briefly waited on so
+        its cleanup can delete that sandbox before the driver moves on.
         """
         index, worker = self._claim_worker()
-        ref = worker.run_attempt.remote(request)
         try:
-            return await ref
-        except asyncio.CancelledError:
-            ray.cancel(ref)
+            ref = worker.run_attempt.remote(request)
             try:
-                await asyncio.wait_for(
-                    asyncio.shield(ref), timeout=self._cancel_timeout_seconds
-                )
-            except (asyncio.TimeoutError, asyncio.CancelledError, ray.exceptions.RayError):
-                pass
-            except Exception as exc:
-                logger.warning("[agent-worker] cleanup after cancel failed: %s", exc)
-            raise
-        except ray.exceptions.RayActorError as exc:
-            logger.error("[agent-worker] worker %d died, replacing it: %s", index, exc)
-            self._workers[index] = self._new_worker()
-            return AttemptResult(sandbox_id=request.sandbox_id, error=f"agent worker died: {exc}")
+                return await ref
+            except asyncio.CancelledError:
+                ray.cancel(ref)
+                if request.sandbox_id is None:
+                    # A worker-owned sandbox is unknown to the driver, so give the
+                    # worker a bounded chance to delete it before moving on.
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(ref), timeout=_CANCEL_TIMEOUT_SECONDS
+                        )
+                    except asyncio.TimeoutError:
+                        logger.warning(
+                            "[agent-worker] worker %d still busy after cancel; its "
+                            "sandbox may leak until the exit-time sweep", index,
+                        )
+                    except (asyncio.CancelledError, ray.exceptions.RayError):
+                        pass
+                    except Exception as exc:
+                        logger.warning("[agent-worker] cleanup after cancel failed: %s", exc)
+                raise
+            except ray.exceptions.RayActorError as exc:
+                logger.error("[agent-worker] worker %d died, replacing it: %s", index, exc)
+                self._workers[index] = self._new_worker()
+                return AttemptResult(sandbox_id=request.sandbox_id, error=f"agent worker died: {exc}")
+        finally:
+            self._inflight[index] -= 1
 
     def shutdown(self) -> None:
         """Kill all worker actors."""

@@ -29,17 +29,21 @@ from coda.agentflow.tokenizer_manager import (
     BaseTokenizerManager,
     create_tokenizer_manager,
 )
-from coda.agentflow.agent import get_agent_class
-from coda.agentflow.agent_worker import AgentWorkerPool, AttemptRequest
-from coda.agentflow.sandbox import SandboxClient, create_sandbox_client
+from coda.agentflow.agent_worker import (
+    AgentWorkerPool,
+    AttemptRequest,
+    build_data_source_context,
+)
+from coda.agentflow.sandbox import SandboxClient
 from coda.agentflow.sandbox.base import RUN_LABEL, close_and_delete_all
 from coda.agentflow.utils import CONTEXT_LENGTH_EXCEEDED, setup_sandbox
-from coda.reward import create_reward_fn
 
 logger = logging.getLogger(__name__)
 
 _ROLLOUT_SINGLE_TURN = "single_turn"
 _ROLLOUT_MULTI_TURN = "multi_turn"
+_RETRY_BACKOFF_SECONDS = 2.0
+_RETRY_BACKOFF_MAX_SECONDS = 20.0
 
 
 def get_rollout_mode(ds_unit) -> str:
@@ -100,6 +104,9 @@ class AgentFlow:
         self.ds_sandbox_clients: dict[int, SandboxClient | None] = {}
         self._sandbox_ids: dict[str, str] = {}
         self._sandbox_contexts: dict[str, dict[str, Any]] = {}
+        # Set once the exit-time sweep has run, so the signal handler and main()'s
+        # finally do not repeat it.
+        self._sandboxes_deleted = False
         # Optional per-data-source cap (sandbox.max_concurrency) on sandboxes in use,
         # i.e. on concurrent multi-turn attempts of that source.
         self._ds_sandbox_sems: dict[int, asyncio.Semaphore] = {}
@@ -163,9 +170,7 @@ class AgentFlow:
             ds_configs=self.ds_configs,
             num_workers=num_workers,
             max_concurrency=int(self.config.agentflow.agent_worker_max_concurrency),
-            cancel_timeout_seconds=float(self.config.agentflow.router.abort_timeout_seconds),
         )
-        self._resources.callback(self.agent_worker_pool.shutdown)
 
     def _init_tokenizer(self) -> None:
         """Initialize tokenizer from config."""
@@ -254,36 +259,26 @@ class AgentFlow:
         logger.info("[init] router ready at %s", self.router_url)
 
     def _init_per_datasource(self) -> None:
-        """Initialize agent classes and reward functions for each data source unit."""
+        """Initialize agent classes, reward functions and sandbox clients per data source."""
 
         for idx, ds_cfg in enumerate(self.config.data_sources):
             self.ds_configs[idx] = ds_cfg
-            rollout_mode = get_rollout_mode(ds_cfg)
+            context = build_data_source_context(ds_cfg)
+            sandbox_client = context.sandbox_client
+            self.ds_sandbox_clients[idx] = sandbox_client
+            self.ds_agent_classes[idx] = context.agent_class
+            self.ds_reward_fns[idx] = context.reward_fn
 
-            sandbox_config = dict(ds_cfg.sandbox)
-            max_concurrency = int(sandbox_config.pop("max_concurrency"))
-            self.ds_sandbox_clients[idx] = create_sandbox_client(sandbox_config)
-            if self.ds_sandbox_clients[idx] is not None and max_concurrency > 0:
+            max_concurrency = int(ds_cfg.sandbox.max_concurrency)
+            if sandbox_client is not None and max_concurrency > 0:
                 self._ds_sandbox_sems[idx] = asyncio.Semaphore(max_concurrency)
                 logger.info("[init] ds[%d] sandbox max_concurrency=%d", idx, max_concurrency)
-            if self.ds_sandbox_clients[idx] is not None:
+            if sandbox_client is not None:
                 logger.info("[init] ds[%d] sandboxes are labelled %s", idx, RUN_LABEL)
-
-            # Agent
-            if rollout_mode == _ROLLOUT_SINGLE_TURN:
-                self.ds_agent_classes[idx] = None
-            else:
-                agent_name = ds_cfg.agent.name
-                if not agent_name:
-                    raise ValueError(f"data_sources[{idx}].agent.name is required for multi_turn mode")
-                self.ds_agent_classes[idx] = get_agent_class(agent_name)
-                logger.info("[init] ds[%d] agent=%s", idx, agent_name)
-
-            # Reward
-            reward_fn = create_reward_fn(ds_cfg.reward)
-            self.ds_reward_fns[idx] = reward_fn
-            if reward_fn:
-                logger.info("[init] ds[%d] reward_fn=%s", idx, reward_fn.__class__.__name__)
+            if context.agent_class is not None:
+                logger.info("[init] ds[%d] agent=%s", idx, context.agent_cfg["name"])
+            if context.reward_fn:
+                logger.info("[init] ds[%d] reward_fn=%s", idx, context.reward_fn.__class__.__name__)
             else:
                 logger.info("[init] ds[%d] no reward_fn configured", idx)
 
@@ -418,10 +413,20 @@ class AgentFlow:
         await self._resources.aclose()
 
     def delete_all_sandboxes(self, timeout_seconds: float) -> None:
-        """Stop creating sandboxes and delete every one this process created or is creating.
+        """Stop creating sandboxes and delete every one this run created.
 
-        Synchronous: it runs once, on the way out of the process.
+        Every process labels its sandboxes with the driver's run id, so one
+        label-scoped sweep covers the driver and every agent worker -- including a
+        worker that died earlier. Workers are killed first: once they are gone,
+        nothing can create a sandbox after the sweep. Synchronous: it runs once, on
+        the way out of the process.
         """
+        if self._sandboxes_deleted:
+            logger.info("Sandboxes already deleted; skipping the second sweep.")
+            return
+        self._sandboxes_deleted = True
+        if self.agent_worker_pool is not None:
+            self.agent_worker_pool.shutdown()
         clients = [client for client in self.ds_sandbox_clients.values() if client is not None]
         if not clients:
             logger.info("No sandboxes to delete.")
@@ -473,6 +478,14 @@ class AgentFlow:
                         self._dump_trajectory(attempt_traj, dump_path)
                     await self._emit_terminal_trajectory(attempt_traj)
                     return Reward(final_reward=0.0, is_valid=False)
+                delay = min(
+                    _RETRY_BACKOFF_SECONDS * (local_retry_idx + 1), _RETRY_BACKOFF_MAX_SECONDS
+                )
+                logger.info(
+                    "[%s] retrying in %.0fs after attempt %d/%d",
+                    traj.trajectory_id, delay, local_retry_idx + 1, self.retry_limit,
+                )
+                await asyncio.sleep(delay)
             # else: _execute_*_turn returned successfully without raising exception — process the reward.
             else:
                 terminal_traj = self._post_process_reward(traj.trajectory_id, attempt_id, reward)
