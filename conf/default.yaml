@@ -262,9 +262,10 @@ opd:
   enable: false
   pg_ratio: 0.0 # L = (1-gkd_ratio)*[A - pg_ratio*KL_token] + gkd_ratio*L_GKD
   gkd_ratio: 0.0
-  pg_kl_method: k1 # k1|topk_kl|full_kl|topk_jsd|full_jsd
-  gkd_kl_method: topk_kl # k2|k3|topk_kl|full_kl|topk_jsd|full_jsd
+  pg_kl_method: k1 # k1|topk_kl|full_kl|topk_jsd|full_jsd|binary_opd|cmopd
+  gkd_kl_method: topk_kl # k2|k3|topk_kl|full_kl|topk_jsd|full_jsd|binary_opd|cmopd
   topk: 256
+  cmopd_tau: 0.8 # C-MOPD: follow the routed teacher unless another teacher's log-ratio disagrees by more than tau
   teacher_nodes: 1
   teacher_gpus_per_node: 8
   teachers: []

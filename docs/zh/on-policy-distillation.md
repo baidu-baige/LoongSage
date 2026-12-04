@@ -14,9 +14,10 @@ LoongSage 将 OPD 拆成两个可独立开关、可加权混合的角色：
 | `opd.enable` | 启用在线蒸馏。 |
 | `opd.pg_ratio` | PG 惩罚系数 $\lambda_{pg}$。`>0` 时把 KL 减到 advantage 上。 |
 | `opd.gkd_ratio` | GKD 损失权重 $\lambda_{gkd}\in[0,1]$。`=1` 为纯蒸馏（跳过 RL 前向与 advantage）。 |
-| `opd.pg_kl_method` | PG 使用的 KL 方法：`k1` / `topk_kl` / `topk_jsd` / `full_kl` / `full_jsd`。 |
-| `opd.gkd_kl_method` | GKD 使用的 KL 方法：`k2` / `k3` / `topk_kl` / `topk_jsd` / `full_kl` / `full_jsd`。 |
+| `opd.pg_kl_method` | PG 使用的 KL 方法：`k1` / `topk_kl` / `topk_jsd` / `full_kl` / `full_jsd` / `binary_opd` / `cmopd`。 |
+| `opd.gkd_kl_method` | GKD 使用的 KL 方法：`k2` / `k3` / `topk_kl` / `topk_jsd` / `full_kl` / `full_jsd` / `binary_opd` / `cmopd`。 |
 | `opd.topk` | top-k 方法保留的教师词表大小。 |
+| `opd.cmopd_tau` | `cmopd` 的冲突阈值 $\tau$，默认 `0.8`。 |
 | `opd.teachers` | 教师列表，每项含 `name`、`hf_path` 与可选的 `dist_ckpt_path`（一个具体的 `train_step_N/dist_ckpt` 目录）。单/多老师均在此配置。 |
 | `opd.teacher_nodes` / `opd.teacher_gpus_per_node` | 教师池的节点数与每节点 GPU 数。 |
 | `opd.model` | 教师的并行度（TP / PP / CP / EP）等模型配置。 |
@@ -55,6 +56,30 @@ $$
 `k1`/`k2`/`k3` 是同一 reverse KL 的三种 token 级估计，但 PG 与 GKD 用法不同：**PG** 把 KL 作为 detached 惩罚值减到 advantage 上，只用其**值**，需要有符号无偏的 per-token 对数比，故用 `k1`（`k2`/`k3` 恒非负，会扭曲惩罚信号）；**GKD** 把 KL 作为可微损失、只用其**梯度**，而 `k1` 的梯度在 on-policy 下期望为零、无法蒸馏，故用 `k2`/`k3`（`k3` 恒非负、方差低，默认推荐）。
 
 新增自定义 KL / 散度算法见[自定义KL算法开发指南](./custom-kl.md)。
+
+### 方向性奖励：BinaryOPD 与 C-MOPD
+
+这两种方法来自论文 *Do We Really Need KL Divergence for On-Policy Distillation?*。它们不使用 KL 的大小，只保留每个 token 的更新方向 $r_t\in\{+1,0,-1\}$。
+
+两者都返回 $-r_t\cdot e^{s-\mathrm{sg}(s)}$，其中 $s=\log\pi_{student}(o_t)$，因此可以用在两个角色上：
+- 用在 **GKD** 上（`gkd_ratio: 1`，即论文中的纯蒸馏设置）：梯度为 $-r_t\nabla\log\pi_{student}$。
+- 用在 **PG** 上：$r_t$ 会叠加到 advantage 上，即 $A_t + \lambda_{pg} r_t$。
+
+| 方法 | 奖励 |
+|------|------|
+| `binary_opd` | $r_t=\mathrm{sign}(\ell_t)$，其中 $\ell_t=\log\pi_{teacher}(o_t)-\log\pi_{student}(o_t)$，教师为该样本路由到的教师。 |
+| `cmopd` | Consensus Multi-Teacher OPD，规则见下文。 |
+
+`cmopd` 中，每个教师 $k$ 各有一个 $\ell_k$；$k^*$ 是由 `data_sources[].teacher_name` 决定的领域教师。奖励规则：
+- $r_t=+1$：$\ell_{k^*}>0$，且所有 $k\ne k^*$ 都满足 $\ell_k>-\tau$；
+- $r_t=-1$：$\ell_{k^*}<0$，且所有 $k\ne k^*$ 都满足 $\ell_k<\tau$；
+- 其余情况 $r_t=0$。
+
+这条规则包含了所有教师意见一致的情形。教师之间有冲突时，只要没有其他教师强烈反对，就沿领域教师的方向更新。
+
+`cmopd` 需要每个教师在每条样本上的 log-prob。它通过声明 `need_all_teachers()`，让每个教师对**全部**样本做 forward，而不只是路由给它的那部分。因此教师侧的计算量是 MOPD 的 K 倍。
+
+训练时会记录 `train/opd_zero_reward_ratio`、`train/opd_consensus_ratio` 和 `train/opd_reward`。论文推荐 $\tau\in\{0.5, 0.8, 1.1\}$；$\tau=0$ 过于保守，会导致大部分 token 的奖励为 0。示例配置见 `conf/qwen3_30b_a3b/cmopd_h20_1node.yaml`。
 
 ### 全词表的显存优化
 

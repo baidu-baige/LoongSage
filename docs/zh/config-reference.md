@@ -274,9 +274,10 @@ OPD（On-Policy Distillation）在 RL 流程中额外挂载若干 teacher 模型
 | `opd.enable` | `false` | 是否启用 OPD。 | 启用后需要提供 `teachers`。 |
 | `opd.pg_ratio` | `0.0` | 混合公式中 policy gradient 分支的 KL 系数。 | 与 `gkd_ratio` 至少一个 `> 0`。 |
 | `opd.gkd_ratio` | `0.0` | 混合公式中 GKD 分支的权重。 | `<= 1`；与 `pg_ratio` 至少一个 `> 0`；`pg_ratio > 0` 与 `gkd_ratio == 1` 互斥。 |
-| `opd.pg_kl_method` | `k1` | PG 分支 KL 估计方法。 | 取值 `k1` / `topk_kl` / `full_kl` / `topk_jsd` / `full_jsd`。 |
-| `opd.gkd_kl_method` | `topk_kl` | GKD 分支 KL 估计方法。 | 取值 `k2` / `k3` / `topk_kl` / `full_kl` / `topk_jsd` / `full_jsd`。 |
+| `opd.pg_kl_method` | `k1` | PG 分支 KL 估计方法。 | 取值 `k1` / `topk_kl` / `full_kl` / `topk_jsd` / `full_jsd` / `binary_opd` / `cmopd`；要求 `trainer.use_rollout_log_probs=false`。 |
+| `opd.gkd_kl_method` | `topk_kl` | GKD 分支 KL 估计方法。 | 取值 `k2` / `k3` / `topk_kl` / `full_kl` / `topk_jsd` / `full_jsd` / `binary_opd` / `cmopd`。 |
 | `opd.topk` | `256` | `topk_*` 类方法保留的 top-K logits 数量。 | 仅 top-k 方法生效。 |
+| `opd.cmopd_tau` | `0.8` | C-MOPD 冲突阈值 $\tau$：只要没有其他教师的 log-ratio 反向超过 $\tau$，就沿路由教师的方向更新。 | 仅 `cmopd` 生效。 |
 | `opd.teacher_nodes` | `1` | teacher 集群节点数。 | 所有 teacher 共用该资源池。`teacher_nodes × teacher_gpus_per_node` 必须能被 `opd.model` 的 `TP × PP × CP` 整除，详见 [11.11](#1111-opd-teacher-并行度)。 |
 | `opd.teacher_gpus_per_node` | `8` | 单节点 teacher GPU 数。 | 同上；由此得出的 `teacher_dp` 需与 `train_dp` 互为整数倍。 |
 | `opd.teachers` | `[]` | teacher 列表，每项包含 `name`、`hf_path` 与可选的 `dist_ckpt_path`。 | 启用 OPD 时必填；`name` 与 data source 的 `teacher_name` 对应。`hf_path` 始终必填 —— 它提供模型结构。`dist_ckpt_path` 让权重从 Megatron dist checkpoint 加载而不读 `hf_path` 的 safetensors；与顶层 `checkpoint_path` 不同，它指向**一个具体的 `dist_ckpt` 目录**。启动时即校验，路径不可用会直接启动失败，不回退到 `hf_path`。 |

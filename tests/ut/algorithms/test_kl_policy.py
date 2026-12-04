@@ -35,14 +35,19 @@ pytest.importorskip("megatron", reason="Megatron-Core is not installed")
 import coda.backends.megatron.kl_ctx as kc
 import coda.backends.megatron.vocab_parallel_kl as vk
 from coda.algorithms.kl_policy import (
+    BinaryOPDPolicy,
+    CMOPDPolicy,
     FullJSDPolicy,
     FullKLPolicy,
     K1Policy,
     K2Policy,
     K3Policy,
+    PerTeacherCollector,
     TopkJSDPolicy,
     TopkKLPolicy,
     build_kl_policies,
+    is_per_teacher_field,
+    per_teacher_field,
 )
 from coda.algorithms.registry import (
     _KL_POLICY_REGISTRY,
@@ -80,9 +85,10 @@ def make_opd_config(pg_method=None, gkd_method=None, *, enable=True,
 # ═══════════════════════════════════════════════════════════════════════════
 
 class TestRegistry:
-    def test_all_seven_registered(self):
+    def test_all_registered(self):
         assert set(_KL_POLICY_REGISTRY.keys()) == {
             "k1", "k2", "k3", "topk_kl", "topk_jsd", "full_kl", "full_jsd",
+            "binary_opd", "cmopd",
         }
 
     def test_get_returns_class(self):
@@ -496,6 +502,119 @@ class TestProduceConsumeFieldNames:
         produced = set(policy.collect_teacher(ctx).keys())
         assert produced == owned
         assert all(k.startswith("teacher_") for k in produced)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Directional-reward policies (BinaryOPD / C-MOPD) + per-teacher collection
+# ═══════════════════════════════════════════════════════════════════════════
+
+class TestPerTeacherCollection:
+    def test_need_all_teachers_flags(self):
+        cfg = make_opd_config(gkd_method="cmopd", teachers=2)
+        assert CMOPDPolicy(cfg).need_all_teachers() is True
+        for cls in (BinaryOPDPolicy, K1Policy, TopkKLPolicy, FullKLPolicy):
+            assert cls(cfg).need_all_teachers() is False
+
+    def test_field_naming(self):
+        name = per_teacher_field("teacher_log_probs", 2)
+        assert name == "teacher_log_probs@2"
+        assert name.startswith("teacher_")
+        assert is_per_teacher_field(name)
+        assert not is_per_teacher_field("teacher_log_probs")
+
+    def test_collector_renames_fields(self):
+        cfg = make_opd_config(gkd_method="cmopd", teachers=3)
+        ctx = MagicMock()
+        lp = [torch.zeros(2)]
+        ctx.log_probs.return_value = lp
+        collector = PerTeacherCollector(CMOPDPolicy(cfg), teacher_idx=2)
+        out = collector.collect_teacher(ctx)
+        assert set(out) == {"teacher_log_probs@2"}
+        assert out["teacher_log_probs@2"] is lp
+        assert collector.need_teacher_logits() is False
+
+
+def _directional_ctx(student, fields, teacher_idx):
+    total = [len(s) for s in student]
+    ctx = KLCtx(
+        batch={"total_lengths": total, "response_lengths": total, "teacher_idx": teacher_idx},
+        output_tensor=None, packed_seq_params=None,
+    )
+    ctx._cache["student_log_probs"] = student
+    ctx.teacher_field = lambda name: fields[name]
+    return ctx
+
+
+class TestBinaryOPD:
+    def test_reward_is_sign_and_grad(self):
+        student = [torch.tensor([0.0, -1.0, -2.0], requires_grad=True)]
+        teacher = [torch.tensor([1.0, -1.0, -3.0])]
+        cfg = make_opd_config(gkd_method="binary_opd")
+        ctx = _directional_ctx(student, {"teacher_log_probs": teacher}, [0])
+        loss, metrics = BinaryOPDPolicy(cfg).compute_kl(cfg, ctx)
+
+        expected_reward = torch.tensor([1.0, 0.0, -1.0])
+        assert torch.equal(metrics["reward"][0], expected_reward)
+        # value == -r; gradient wrt student log-probs == -r
+        assert torch.allclose(loss[0].detach(), -expected_reward)
+        loss[0].sum().backward()
+        assert torch.allclose(student[0].grad, -expected_reward)
+
+
+class TestCMOPD:
+    # log-ratios l_k = log p_k - log p_s per token for K=3 teachers (student lp = 0).
+    # Trajectory 0 is routed to teacher 0, trajectory 1 to teacher 1.
+    TRAJ0 = [
+        # (l_0,  l_1,  l_2)   reward @ tau=0.8
+        ([1.0, 2.0, 0.5], 1.0),     # all teachers prefer more
+        ([-1.0, -2.0, -0.5], -1.0),  # all teachers prefer less
+        ([1.0, -0.5, 0.3], 1.0),    # conflict, others within -tau
+        ([1.0, -1.0, 0.3], 0.0),    # conflict, teacher 1 strongly disagrees
+        ([-1.0, 0.5, -0.3], -1.0),  # conflict, others within +tau
+        ([-1.0, 1.0, -0.3], 0.0),   # conflict, teacher 1 strongly disagrees
+        ([0.0, 1.0, 1.0], 0.0),     # routed teacher has no direction
+    ]
+    TRAJ1 = [
+        ([-2.0, 1.0, 0.5], 0.0),    # routed=1 up, teacher 0 strongly disagrees
+        ([-0.5, 1.0, 0.5], 1.0),    # routed=1 up, mild disagreement
+    ]
+
+    def _run(self, tau, requires_grad=False):
+        cfg = make_opd_config(gkd_method="cmopd", teachers=3)
+        cfg.opd.cmopd_tau = tau
+        trajs = [self.TRAJ0, self.TRAJ1]
+        student = [torch.zeros(len(t), requires_grad=requires_grad) for t in trajs]
+        fields = {
+            per_teacher_field("teacher_log_probs", k): [
+                torch.tensor([ratios[k] for ratios, _ in t]) for t in trajs
+            ]
+            for k in range(3)
+        }
+        ctx = _directional_ctx(student, fields, [0, 1])
+        loss, metrics = CMOPDPolicy(cfg).compute_kl(cfg, ctx)
+        return student, loss, metrics
+
+    def test_reward_table(self):
+        _, loss, metrics = self._run(tau=0.8)
+        expected = [torch.tensor([r for _, r in t]) for t in (self.TRAJ0, self.TRAJ1)]
+        for got, exp in zip(metrics["reward"], expected):
+            assert torch.equal(got, exp)
+        for got, exp in zip(metrics["zero_reward_ratio"], expected):
+            assert torch.equal(got, (exp == 0).float())
+        assert torch.equal(metrics["consensus_ratio"][0], torch.tensor([1., 1., 0., 0., 0., 0., 0.]))
+        for got, exp in zip(loss, expected):
+            assert torch.allclose(got.detach(), -exp)
+
+    def test_tau_zero_requires_consensus(self):
+        _, _, metrics = self._run(tau=0.0)
+        assert torch.equal(metrics["reward"][0], torch.tensor([1., -1., 0., 0., 0., 0., 0.]))
+        assert torch.equal(metrics["reward"][1], torch.tensor([0., 0.]))
+
+    def test_gradient_is_minus_reward(self):
+        student, loss, metrics = self._run(tau=0.8, requires_grad=True)
+        torch.cat(loss).sum().backward()
+        for s, r in zip(student, metrics["reward"]):
+            assert torch.allclose(s.grad, -r)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

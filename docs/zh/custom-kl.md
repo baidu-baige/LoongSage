@@ -26,6 +26,11 @@ class MyKL(TopkVocabPolicy):        # 或 LogProbKLPolicy / FullVocabPolicy
 - `TopkVocabPolicy`：需要教师 top-k log-prob 与索引。
 - `FullVocabPolicy`：声明 `need_teacher_logits()`，通过 `ctx.teacher_logits()` 取重建后的全词表 logits。
 
+如果需要**所有**教师的数据，而不只是该行路由到的那一个教师，可以重写 `need_all_teachers()` 并返回 `True`（`cmopd` 就是这样做的）：
+- 每个教师都会对全部行做一次 forward。
+- `collect_teacher` 产出的字段会对每个教师各送一份，字段名为 `per_teacher_field(name, k)`，例如 `teacher_log_probs@1`，其中 `k in range(len(config.opd.teachers))`。
+- `ctx.batch["teacher_idx"]` 仍然是每行路由到的教师。
+
 ## 3. 配置引用
 
 注册后即可在 `opd.pg_kl_method` / `opd.gkd_kl_method` 中按名字引用：

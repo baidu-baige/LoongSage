@@ -122,6 +122,14 @@ class TeacherManager:
         if self.config.opd.pg_ratio > 0 and self.config.opd.gkd_ratio == 1:
             raise ValueError("opd.pg_ratio > 0 and opd.gkd_ratio == 1 are mutually exclusive")
 
+        # The PG-role per-token KL is computed in the old-log-prob forward,
+        # which is skipped when rollout log-probs are reused.
+        if self.config.opd.pg_ratio > 0 and self.config.trainer.get("use_rollout_log_probs", False):
+            raise ValueError(
+                "opd.pg_ratio > 0 requires trainer.use_rollout_log_probs=false "
+                "(the PG KL is computed in the log-prob recompute forward)"
+            )
+
     def async_init(self):
         """Initialize all teacher workers.
 
@@ -149,9 +157,9 @@ class TeacherManager:
     def compute_teacher(self, rollout_data_ref):
         """Dispatch teacher forward to all workers and collect results.
 
-        Each output-rank worker returns ``dict[int, ray.ObjectRef]`` mapping
-        train_dp_rank to teacher output refs. This method aggregates them
-        into ``rollout_data_ref[rank].teacher_worker_ref``.
+        Each output-rank worker returns ``dict[int, list[ray.ObjectRef]]``
+        mapping train_dp_rank to teacher output refs. This method aggregates
+        them into ``rollout_data_ref[rank].teacher_worker_ref``.
 
         Returns:
             The updated ``rollout_data_ref`` with teacher refs attached.
@@ -162,7 +170,7 @@ class TeacherManager:
         for result in all_results:
             if not result:
                 continue
-            for rank, ref in result.items():
-                rollout_data_ref[rank].teacher_worker_ref.append(ref)
+            for rank, refs in result.items():
+                rollout_data_ref[rank].teacher_worker_ref.extend(refs)
 
         return rollout_data_ref

@@ -70,3 +70,10 @@ def test_gkd_ratio_accepts_closed_unit_interval(gkd_ratio):
 def test_opd_ratios_reject_invalid_combinations(pg_ratio, gkd_ratio, message):
     with pytest.raises(ValueError, match=message):
         validate(make_config(pg_ratio=pg_ratio, gkd_ratio=gkd_ratio))
+
+
+def test_pg_rejects_rollout_log_probs():
+    config = make_config(pg_ratio=1.0, gkd_ratio=0.0)
+    config.trainer.use_rollout_log_probs = True
+    with pytest.raises(ValueError, match=r"use_rollout_log_probs=false"):
+        validate(config)

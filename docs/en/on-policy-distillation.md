@@ -14,9 +14,10 @@ LoongSage splits OPD into two roles that can be enabled independently and mixed 
 | `opd.enable` | Enables on-policy distillation. |
 | `opd.pg_ratio` | PG penalty coefficient $\lambda_{pg}$. When `>0`, the KL is subtracted from the advantage. |
 | `opd.gkd_ratio` | GKD loss weight $\lambda_{gkd}\in[0,1]$. `=1` means pure distillation (the RL forward pass and advantage estimation are skipped). |
-| `opd.pg_kl_method` | The KL method used by PG: `k1` / `topk_kl` / `topk_jsd` / `full_kl` / `full_jsd`. |
-| `opd.gkd_kl_method` | The KL method used by GKD: `k2` / `k3` / `topk_kl` / `topk_jsd` / `full_kl` / `full_jsd`. |
+| `opd.pg_kl_method` | The KL method used by PG: `k1` / `topk_kl` / `topk_jsd` / `full_kl` / `full_jsd` / `binary_opd` / `cmopd`. |
+| `opd.gkd_kl_method` | The KL method used by GKD: `k2` / `k3` / `topk_kl` / `topk_jsd` / `full_kl` / `full_jsd` / `binary_opd` / `cmopd`. |
 | `opd.topk` | The teacher vocabulary size kept by the top-k methods. |
+| `opd.cmopd_tau` | Conflict threshold $\tau$ of `cmopd` (default `0.8`). |
 | `opd.teachers` | The teacher list; each entry contains `name`, `hf_path` and an optional `dist_ckpt_path` (one concrete `train_step_N/dist_ckpt` dir). Both single-teacher and multi-teacher setups are configured here. |
 | `opd.teacher_nodes` / `opd.teacher_gpus_per_node` | The number of nodes in the teacher pool and the number of GPUs per node. |
 | `opd.model` | Model configuration of the teacher, such as its parallelism degrees (TP / PP / CP / EP). |
@@ -55,6 +56,30 @@ All KL in the framework is reverse KL, that is $D_{\text{KL}}(\pi_{student}\|\pi
 `k1`/`k2`/`k3` are three token-level estimates of the same reverse KL, but PG and GKD use them differently: **PG** subtracts the KL from the advantage as a detached penalty value and only uses its **value**, which requires a signed unbiased per-token log-ratio, hence `k1` (`k2`/`k3` are always non-negative and would distort the penalty signal); **GKD** uses the KL as a differentiable loss and only uses its **gradient**, and the gradient of `k1` has zero expectation on-policy and therefore cannot distill, hence `k2`/`k3` (`k3` is always non-negative and has low variance, and is the recommended default).
 
 To add a custom KL / divergence algorithm, see the [Custom KL Algorithm Development Guide](./custom-kl.md).
+
+### Directional Rewards: BinaryOPD and C-MOPD
+
+These two methods come from *Do We Really Need KL Divergence for On-Policy Distillation?*. They drop the KL magnitude and keep only a per-token direction $r_t\in\{+1,0,-1\}$. Both return $-r_t\cdot e^{s-\mathrm{sg}(s)}$, where $s=\log\pi_{student}(o_t)$, so they work in either role:
+
+- With **GKD** (`gkd_ratio: 1`, pure distillation as in the paper), the gradient is $-r_t\nabla\log\pi_{student}$.
+- With **PG**, $r_t$ is added to the advantage ($A_t + \lambda_{pg} r_t$).
+
+| Method | Reward |
+|------|------|
+| `binary_opd` | $r_t=\mathrm{sign}(\ell_t)$, where $\ell_t=\log\pi_{teacher}(o_t)-\log\pi_{student}(o_t)$ for the routed teacher. |
+| `cmopd` | Consensus Multi-Teacher OPD; see below. |
+
+For `cmopd`, every teacher $k$ gives $\ell_k$, and $k^*$ is the row's routed (domain) teacher from `data_sources[].teacher_name`:
+
+- $r_t=+1$ if $\ell_{k^*}>0$ and $\ell_k>-\tau$ for every $k\ne k^*$.
+- $r_t=-1$ if $\ell_{k^*}<0$ and $\ell_k<\tau$ for every $k\ne k^*$.
+- $r_t=0$ otherwise.
+
+This covers both cases where all teachers agree. When teachers conflict, the update follows the domain teacher only if no other teacher strongly disagrees.
+
+`cmopd` needs every teacher's log-prob on every row. It declares `need_all_teachers()`, which makes each teacher forward **all** rows instead of only its routed ones, so teacher compute is K times that of MOPD.
+
+C-MOPD logs `train/opd_zero_reward_ratio`, `train/opd_consensus_ratio` and `train/opd_reward`. The paper recommends $\tau\in\{0.5, 0.8, 1.1\}$; with $\tau=0$ most tokens end up with zero reward. See `conf/qwen3_30b_a3b/cmopd_h20_1node.yaml` for an example.
 
 ### Memory Optimization for Full Vocabulary
 

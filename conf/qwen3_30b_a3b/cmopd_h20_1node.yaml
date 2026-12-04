@@ -1,0 +1,16 @@
+# @package _global_
+# Consensus Multi-Teacher On-Policy Distillation (C-MOPD) on the MOPD recipe:
+# every token is supervised by all teachers with a directional reward; each data
+# source's teacher_name still picks the domain teacher k*. Pure distillation
+# (gkd_ratio: 1). Every teacher runs on every row, so teacher compute is K x MOPD.
+#
+#   bash examples/start.sh qwen3_30b_a3b/cmopd_h20_1node <same overrides as mopd_h20_1node>
+defaults:
+  - /qwen3_30b_a3b/mopd_h20_1node
+  - _self_
+
+opd:
+  pg_ratio: 0
+  gkd_ratio: 1
+  gkd_kl_method: cmopd
+  cmopd_tau: 0.8

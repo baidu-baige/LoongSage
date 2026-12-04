@@ -16,7 +16,11 @@ from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 from omegaconf import DictConfig, OmegaConf
 
 from coda.backends.megatron.model import forward_teacher
-from coda.algorithms.kl_policy import build_kl_policies
+from coda.algorithms.kl_policy import (
+    PerTeacherCollector,
+    build_kl_policies,
+    is_per_teacher_field,
+)
 from coda.backends.megatron.data import (
     concat_rollout_batch,
     slice_rollout_batch,
@@ -140,6 +144,10 @@ class MegatronTeacherWorker(BaseTeacherWorker):
         # Load first teacher to initialize model structure
         self._load_teacher_model(self.teacher_index_list[0])
         self.kl_policies = build_kl_policies(self.config)
+        # Policies needing fields from every teacher switch compute_teacher to
+        # broadcast mode (every teacher runs on every row).
+        self._broadcast_policies = [p for p in self.kl_policies.values() if p.need_all_teachers()]
+        self._routed_policies = [p for p in self.kl_policies.values() if not p.need_all_teachers()]
 
         # Holds one CPU snapshot per teacher: used for teacher switching and offload.
         self._weights_backuper = TensorBackuper(
@@ -244,19 +252,32 @@ class MegatronTeacherWorker(BaseTeacherWorker):
         Only output-rank workers (last-PP + TP0 + CP0) organize results by
         train_dp_rank and ray.put them; non-output-rank workers return ``{}``.
 
+        In broadcast mode (some policy ``need_all_teachers()``), every teacher
+        of this group runs on every row: the routed rows of each teacher still
+        form the usual (primary) output, while the per-teacher fields of
+        all rows go into a separate aux batch (``seq_index``,
+        ``train_dp_ranks`` and ``<field>@<teacher_idx>`` fields).
+
         Returns:
-            ``dict[int, ray.ObjectRef]`` — keyed by ``train_dp_rank``.
-            Each ref resolves to a ``RolloutBatch`` containing the subset of
-            trajectories destined for that train DP rank, with fields:
-            ``seq_index``, ``teacher_idx``, ``train_dp_ranks``, plus
-            per-token teacher outputs (e.g. log-probs, top-k log-probs).
+            ``dict[int, list[ray.ObjectRef]]`` — keyed by ``train_dp_rank``.
+            Each ref resolves to a ``RolloutBatch`` with the subset of
+            trajectories destined for that train DP rank: the primary batch has
+            ``seq_index``, ``teacher_idx``, ``train_dp_ranks`` plus per-token
+            teacher outputs (e.g. log-probs, top-k log-probs); in broadcast
+            mode an aux batch follows.
         """
         rollout_data = self._fetch_rollout_data(rollout_data_ref)
         self._attach_teacher_idx(rollout_data)
+        broadcast = bool(self._broadcast_policies)
 
-        teacher_batches = group_rollout_batch(
-            rollout_data, "teacher_idx", allowed_keys=self.teacher_index_list,
-        )
+        if broadcast:
+            teacher_batches = (
+                {t: rollout_data for t in self.teacher_index_list} if rollout_data["seq_index"] else {}
+            )
+        else:
+            teacher_batches = group_rollout_batch(
+                rollout_data, "teacher_idx", allowed_keys=self.teacher_index_list,
+            )
 
         if not teacher_batches:
             logger.info("[Teacher rank %s] compute_teacher: no teacher_batches, returning empty", self.rank)
@@ -270,13 +291,30 @@ class MegatronTeacherWorker(BaseTeacherWorker):
         # All ranks execute forward (PP/TP communication requires all ranks to participate)
         # Accumulate per-teacher results into combined within the same loop on output ranks
         combined: RolloutBatch | None = None
+        aux: RolloutBatch | None = None
         for teacher_idx in ordered_teachers:
             batch = teacher_batches[teacher_idx]
-            result = self._run_single_teacher(batch, teacher_idx)
+            policies = self._routed_policies + [
+                PerTeacherCollector(p, teacher_idx) for p in self._broadcast_policies
+            ]
+            result = self._run_single_teacher(batch, teacher_idx, policies)
             logger.info("[Teacher rank %s] compute_teacher: teacher %s forward done", self.rank, teacher_idx)
 
             if not is_output:
                 continue
+
+            if broadcast:
+                # Every teacher ran on the same rows, so aux fields are row-aligned.
+                if aux is None:
+                    aux = {"seq_index": batch["seq_index"], "train_dp_ranks": batch["train_dp_ranks"]}
+                for key in [k for k in result if is_per_teacher_field(k)]:
+                    aux[key] = result.pop(key)
+                # Primary output keeps only the rows routed to this teacher.
+                rows = [i for i, t in enumerate(batch["teacher_idx"]) if t == teacher_idx]
+                if not rows:
+                    continue
+                result = {k: [v[i] for i in rows] for k, v in result.items()}
+                batch = {k: [batch[k][i] for i in rows] for k in ("seq_index", "train_dp_ranks")}
 
             n = len(batch["seq_index"])
             result["seq_index"] = batch["seq_index"]
@@ -291,8 +329,13 @@ class MegatronTeacherWorker(BaseTeacherWorker):
         if not is_output:
             return {}
 
-        per_rank = group_rollout_batch(combined, "train_dp_ranks")
-        return {rank: ray.put(data) for rank, data in per_rank.items()}
+        refs: dict[int, list] = {}
+        for part in (combined, aux):
+            if part is None:
+                continue
+            for rank, data in group_rollout_batch(part, "train_dp_ranks").items():
+                refs.setdefault(rank, []).append(ray.put(data))
+        return refs
 
     # ------------------------------------------------------------------
     # compute_teacher helpers
@@ -357,12 +400,15 @@ class MegatronTeacherWorker(BaseTeacherWorker):
                 mpu.get_context_parallel_rank() == 0)
 
     @torch.no_grad()
-    def _run_single_teacher(self, rollout_data, teacher_idx: int) -> dict[str, list[torch.Tensor]]:
+    def _run_single_teacher(self, rollout_data, teacher_idx: int, policies: list) -> dict[str, list[torch.Tensor]]:
         """Run a single teacher forward pass. Auto-switches weights if needed.
 
         Rows are per-Segment (the source flattens at ``put_dp_shards_to_ray``), so
         each Segment is its own packed sequence — attention never crosses Segment
         boundaries, matching how the tokens were produced at rollout time.
+
+        Args:
+            policies: KL policies whose ``collect_teacher`` drive this forward.
 
         Returns:
             On the last PP stage: per-Segment teacher outputs (e.g. teacher_entropy,
@@ -381,7 +427,7 @@ class MegatronTeacherWorker(BaseTeacherWorker):
         )
 
         return forward_teacher(self.config, self.model, data_iterator, num_microbatches_list[0],
-                               policies=list(self.kl_policies.values()))
+                               policies=policies)
 
     def _move_rollout_data_to_device(self, rollout_data: RolloutBatch):
         """Move core tensor fields to the current CUDA device for teacher forward."""

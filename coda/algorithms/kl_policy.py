@@ -56,7 +56,31 @@ __all__ = [
     "K3Policy",
     "TopkKLPolicy",
     "TopkJSDPolicy",
+    "BinaryOPDPolicy",
+    "CMOPDPolicy",
+    "PerTeacherCollector",
+    "per_teacher_field",
+    "is_per_teacher_field",
 ]
+
+
+# Separator between a teacher field name and the teacher index for fields that
+# are collected from EVERY teacher (see :meth:`KLPolicy.need_all_teachers`).
+_PER_TEACHER_SEP = "@"
+
+
+def per_teacher_field(name: str, teacher_idx: int) -> str:
+    """Transport name of field *name* collected from teacher *teacher_idx*.
+
+    Keeps the ``"teacher_"`` prefix of *name*, so prefix-based fetch/free sweeps
+    pick it up unchanged (e.g. ``teacher_log_probs@1``).
+    """
+    return f"{name}{_PER_TEACHER_SEP}{int(teacher_idx)}"
+
+
+def is_per_teacher_field(name: str) -> bool:
+    """True for fields produced by :func:`per_teacher_field`."""
+    return _PER_TEACHER_SEP in name
 
 
 def build_kl_policies(config: DictConfig) -> dict[str, "KLPolicy"]:
@@ -159,6 +183,18 @@ class KLPolicy(ABC):
         """
         return False
 
+    def need_all_teachers(self) -> bool:
+        """Whether this policy needs its teacher fields from EVERY teacher.
+
+        By default each row is routed to a single teacher (``teacher_idx``).
+        When True, the teacher worker runs every teacher on every row and the
+        fields returned by :meth:`collect_teacher` arrive on the student side
+        once per teacher, named ``per_teacher_field(name, k)`` for
+        ``k in range(len(config.opd.teachers))``; ``ctx.batch["teacher_idx"]``
+        still gives the routed (domain) teacher of each row.
+        """
+        return False
+
     @abstractmethod
     def compute_kl(
         self, config: DictConfig, ctx: "KLCtx"
@@ -172,6 +208,30 @@ class KLPolicy(ABC):
         gather + response-slice + loss-mask-weighted sum as ``per_token_kl``,
         so do NOT pre-reduce to a scalar here.
         """
+
+
+class PerTeacherCollector(KLPolicy):
+    """Teacher-side adapter for a :meth:`~KLPolicy.need_all_teachers` policy.
+
+    Used by the teacher worker when running teacher *teacher_idx*: delegates to
+    the wrapped policy's ``collect_teacher`` and renames every produced field to
+    ``per_teacher_field(name, teacher_idx)``.  Collection only — never used for
+    ``compute_kl``.
+    """
+
+    def __init__(self, policy: KLPolicy, teacher_idx: int):
+        super().__init__(policy.config)
+        self.policy = policy
+        self.teacher_idx = teacher_idx
+
+    def collect_teacher(self, ctx: "TeacherCtx") -> dict[str, list[torch.Tensor]]:
+        return {
+            per_teacher_field(name, self.teacher_idx): values
+            for name, values in self.policy.collect_teacher(ctx).items()
+        }
+
+    def compute_kl(self, config, ctx):
+        raise NotImplementedError("PerTeacherCollector only collects teacher fields")
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -320,10 +380,108 @@ class K3Policy(LogProbKLPolicy):
         s_cat = torch.cat(student_lp)
         t_cat = torch.cat(teacher_lp)
 
-        ratio = t_cat - s_cat
+        ratio = torch.clamp(t_cat - s_cat, min=-20.0, max=20.0)
         kl_cat = torch.exp(ratio) - ratio - 1.0
         per_token_kl = list(kl_cat.split(lengths))
         return per_token_kl, {}
+
+
+# ════════════════════════════════════════════════════════════════════════
+# directional-reward policies (BinaryOPD / C-MOPD)
+# ════════════════════════════════════════════════════════════════════════
+
+def _directional_loss(reward: torch.Tensor, s_lp: torch.Tensor) -> torch.Tensor:
+    """Per-token ``-r * exp(s - sg(s))`` for a detached directional reward ``r``.
+
+    Value is ``-r`` and gradient is ``-r * grad(log pi_s)``, so one formula
+    serves both OPD roles:
+
+    * ``pg``  (no-grad forward): ``advantages -= pg_ratio * (-r)``, i.e. the
+      reward is added to the advantage.
+    * ``gkd`` (training forward): minimizing it is the policy-gradient update
+      ``max sum r_t log pi_s(o_t)``.
+    """
+    return -reward * torch.exp(s_lp - s_lp.detach())
+
+
+@register_kl_policy("binary_opd")
+class BinaryOPDPolicy(LogProbKLPolicy):
+    """BinaryOPD: reward ``sign(log pi_t(a) - log pi_s(a))`` on the routed teacher.
+
+    Keeps only the direction toward the teacher (+1 if the teacher assigns the
+    sampled token more probability than the student, -1 if less, 0 if equal).
+    """
+
+    def compute_kl(self, config, ctx):
+        student_lp = ctx.student_log_probs()
+        teacher_lp = ctx.teacher_field(self.TEACHER_LOG_PROBS)
+
+        lengths = [len(s) for s in student_lp]
+        s_cat = torch.cat(student_lp)
+        t_cat = torch.cat(teacher_lp)
+
+        reward = torch.sign(t_cat - s_cat.detach())
+        loss_cat = _directional_loss(reward, s_cat)
+        return list(loss_cat.split(lengths)), {
+            "reward": list(reward.split(lengths)),
+        }
+
+
+@register_kl_policy("cmopd")
+class CMOPDPolicy(LogProbKLPolicy):
+    """Consensus Multi-Teacher OPD: directional reward from all teachers.
+
+    With ``l_k = log(p_k / p_s)`` for every teacher ``k`` and ``k*`` the row's
+    routed (domain) teacher:
+
+    * ``+1`` if ``l_k* > 0`` and ``l_k > -tau`` for every ``k != k*``;
+    * ``-1`` if ``l_k* < 0`` and ``l_k <  tau`` for every ``k != k*``;
+    * ``0``  otherwise.
+
+    This covers the "all teachers agree" cases (which satisfy the bounds for
+    any ``tau >= 0``) and the conflict fallback to the domain teacher when no
+    other teacher strongly disagrees.  ``tau`` is ``opd.cmopd_tau``.
+    """
+
+    def need_all_teachers(self) -> bool:
+        return True
+
+    def compute_kl(self, config, ctx):
+        tau = float(config.opd.get("cmopd_tau", 0.8))
+        num_teachers = len(config.opd.teachers)
+
+        student_lp = ctx.student_log_probs()
+        lengths = [len(s) for s in student_lp]
+        s_cat = torch.cat(student_lp)
+        s_detached = s_cat.detach()
+
+        # [N, K] per-token log-ratio of every teacher vs. the student.
+        log_ratio = torch.stack(
+            [
+                torch.cat(ctx.teacher_field(per_teacher_field(self.TEACHER_LOG_PROBS, k))) - s_detached
+                for k in range(num_teachers)
+            ],
+            dim=-1,
+        )
+
+        routed = torch.cat([
+            torch.full((n,), int(t), dtype=torch.long, device=s_cat.device)
+            for n, t in zip(lengths, ctx.batch["teacher_idx"])
+        ])
+        is_routed = torch.nn.functional.one_hot(routed, num_teachers).bool()
+        routed_ratio = log_ratio.gather(-1, routed.unsqueeze(-1)).squeeze(-1)
+
+        up = (routed_ratio > 0) & ((log_ratio > -tau) | is_routed).all(dim=-1)
+        down = (routed_ratio < 0) & ((log_ratio < tau) | is_routed).all(dim=-1)
+        reward = up.to(s_cat.dtype) - down.to(s_cat.dtype)
+        consensus = (log_ratio > 0).all(dim=-1) | (log_ratio < 0).all(dim=-1)
+
+        loss_cat = _directional_loss(reward, s_cat)
+        return list(loss_cat.split(lengths)), {
+            "reward": list(reward.split(lengths)),
+            "zero_reward_ratio": list((reward == 0).to(s_cat.dtype).split(lengths)),
+            "consensus_ratio": list(consensus.to(s_cat.dtype).split(lengths)),
+        }
 
 
 # ════════════════════════════════════════════════════════════════════════

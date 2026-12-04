@@ -180,6 +180,24 @@ def merge_rollout_batch(batches: list[RolloutBatch], key: str) -> RolloutBatch:
     return merged
 
 
+def merge_teacher_batches(batches: list[RolloutBatch]) -> RolloutBatch:
+    """Merge teacher output batches into one batch keyed by ``seq_index``.
+
+    Batches are bucketed by their field set and each bucket is merged with
+    :func:`merge_rollout_batch` (so each bucket must cover ``[0, N)`` exactly).
+    Normally there is a single bucket (the routed teacher outputs); in broadcast
+    mode each teacher group additionally ships an aux batch with its own
+    per-teacher fields over all rows, forming one extra bucket per group.
+    """
+    buckets: dict[frozenset, list[RolloutBatch]] = {}
+    for b in batches:
+        buckets.setdefault(frozenset(b), []).append(b)
+    merged: RolloutBatch = {}
+    for bucket in buckets.values():
+        merged.update(merge_rollout_batch(bucket, "seq_index"))
+    return merged
+
+
 # ────────────────────────────────────────────────────────────────────────
 # Data Fetching
 # ────────────────────────────────────────────────────────────────────────
@@ -201,7 +219,7 @@ def get_rollout_data(rollout_data_ref) -> RolloutBatch:
     teacher_tensor_fields: list[str] = []
     if box.teacher_worker_ref:
         all_teacher_data = ray.get(box.teacher_worker_ref)
-        merged = merge_rollout_batch(all_teacher_data, "seq_index")  # seq_index dropped here
+        merged = merge_teacher_batches(all_teacher_data)  # seq_index dropped here
 
         n = len(rollout_data["tokens"])
         merged_n = len(merged["teacher_idx"])

@@ -26,6 +26,12 @@ Pick the base class according to the teacher data you need:
 - `TopkVocabPolicy`: requires the teacher's top-k log-probs and indices.
 - `FullVocabPolicy`: declares `need_teacher_logits()`, and obtains the reconstructed full-vocabulary logits via `ctx.teacher_logits()`.
 
+To get the teacher data from **every** teacher instead of only the row's routed one, override `need_all_teachers()` to return `True` (as `cmopd` does):
+
+- Each teacher then forwards all rows.
+- The fields returned by `collect_teacher` arrive as `per_teacher_field(name, k)` (e.g. `teacher_log_probs@1`) for `k in range(len(config.opd.teachers))`.
+- `ctx.batch["teacher_idx"]` still holds each row's routed teacher.
+
 ## 3. Config Reference
 
 After registration, it can be referenced by name in `opd.pg_kl_method` / `opd.gkd_kl_method`:

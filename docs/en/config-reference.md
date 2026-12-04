@@ -268,9 +268,10 @@ OPD (On-Policy Distillation) attaches one or more teacher models to the RL loop 
 | `opd.enable` | `false` | Enable OPD. | Requires a non-empty `teachers` list. |
 | `opd.pg_ratio` | `0.0` | KL coefficient in the policy-gradient branch of the mixture. | No upper bound in code; at least one of this / `gkd_ratio` must be `> 0`. |
 | `opd.gkd_ratio` | `0.0` | Weight on the GKD branch of the mixture. | Must be `<= 1`; at least one of this / `pg_ratio` must be `> 0`; `pg_ratio > 0` and `gkd_ratio == 1` are mutually exclusive. |
-| `opd.pg_kl_method` | `k1` | KL estimator for the PG branch. | One of `k1` / `topk_kl` / `full_kl` / `topk_jsd` / `full_jsd`. |
-| `opd.gkd_kl_method` | `topk_kl` | KL estimator for the GKD branch. | One of `k2` / `k3` / `topk_kl` / `full_kl` / `topk_jsd` / `full_jsd`. |
+| `opd.pg_kl_method` | `k1` | KL estimator for the PG branch. | One of `k1` / `topk_kl` / `full_kl` / `topk_jsd` / `full_jsd` / `binary_opd` / `cmopd`. Requires `trainer.use_rollout_log_probs=false`. |
+| `opd.gkd_kl_method` | `topk_kl` | KL estimator for the GKD branch. | One of `k2` / `k3` / `topk_kl` / `full_kl` / `topk_jsd` / `full_jsd` / `binary_opd` / `cmopd`. |
 | `opd.topk` | `256` | Top-K logits retained by `topk_*` methods. | Only relevant to top-k methods. |
+| `opd.cmopd_tau` | `0.8` | C-MOPD conflict threshold $\tau$: the routed teacher's direction is followed unless another teacher's log-ratio disagrees by more than $\tau$. | Only relevant to `cmopd`. |
 | `opd.teacher_nodes` | `1` | Number of teacher nodes. | Shared across all teachers. `teacher_nodes × teacher_gpus_per_node` must be divisible by `opd.model`'s `TP × PP × CP` — see [11.11](#1111-opd-teacher-parallelism). |
 | `opd.teacher_gpus_per_node` | `8` | GPUs per teacher node. | Same as above; the resulting `teacher_dp` must be mutually divisible with `train_dp`. |
 | `opd.teachers` | `[]` | Teacher list; each entry has `name`, `hf_path` and an optional `dist_ckpt_path`. | Required when OPD is enabled; `name` must match the data source's `teacher_name`. `hf_path` is always required — it supplies the model structure. `dist_ckpt_path` loads the weights from a Megatron dist checkpoint instead of `hf_path`'s safetensors; it names **one concrete `dist_ckpt` dir**, unlike the top-level `checkpoint_path`. Validated at startup; an unusable path fails the run instead of falling back to `hf_path`. |

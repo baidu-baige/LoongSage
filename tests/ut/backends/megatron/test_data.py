@@ -22,6 +22,7 @@ from coda.backends.megatron.data import (
     get_rollout_data,
     group_rollout_batch,
     merge_rollout_batch,
+    merge_teacher_batches,
     slice_rollout_batch,
 )
 
@@ -554,6 +555,46 @@ class TestGroupMergeRolloutBatchMultimodal:
         part = slice_rollout_batch(data, 3, 1)
         assert part["multimodal_train_inputs"] == [None]
         assert part["image_table"] is data["image_table"]
+
+
+class TestMergeTeacherBatches:
+    """Routed (primary) batches plus per-group aux batches of per-teacher fields."""
+
+    @staticmethod
+    def _primary():
+        # Rows 0, 2 routed to teacher 0 (group A); row 1 to teacher 1 (group B).
+        return [
+            {"seq_index": [0, 2], "teacher_idx": [0, 0], "train_dp_ranks": [0, 0],
+             "teacher_entropy": [torch.tensor([0.0]), torch.tensor([2.0])]},
+            {"seq_index": [1], "teacher_idx": [1], "train_dp_ranks": [0],
+             "teacher_entropy": [torch.tensor([1.0])]},
+        ]
+
+    @staticmethod
+    def _aux(k, seq_index):
+        return {"seq_index": seq_index, "train_dp_ranks": [0] * len(seq_index),
+                f"teacher_log_probs@{k}": [torch.tensor([float(10 * k + i)]) for i in seq_index]}
+
+    def test_primary_only_matches_merge_rollout_batch(self):
+        assert merge_teacher_batches(self._primary()).keys() == \
+            merge_rollout_batch(self._primary(), "seq_index").keys()
+
+    def test_primary_plus_aux(self):
+        batches = self._primary() + [
+            self._aux(0, [0, 1, 2]),
+            # Group B's aux arrives split across two teacher DP ranks.
+            self._aux(1, [2]), self._aux(1, [0, 1]),
+        ]
+        merged = merge_teacher_batches(batches)
+        assert merged["teacher_idx"] == [0, 1, 0]
+        assert [t.item() for t in merged["teacher_entropy"]] == [0.0, 1.0, 2.0]
+        assert [t.item() for t in merged["teacher_log_probs@0"]] == [0.0, 1.0, 2.0]
+        assert [t.item() for t in merged["teacher_log_probs@1"]] == [10.0, 11.0, 12.0]
+        assert "seq_index" not in merged
+
+    def test_aux_missing_rows_raises(self):
+        with pytest.raises(ValueError, match="contiguous"):
+            merge_teacher_batches(self._primary() + [self._aux(0, [0, 2])])
 
 
 # ═══════════════════════════════════════════════════════════════════════════
