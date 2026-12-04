@@ -402,7 +402,7 @@ def test_pool_uses_default_yaml_values(monkeypatch):
     agentflow_cfg = OmegaConf.to_container(OmegaConf.load(default_yaml).agentflow)
     flow = _flow_stub(partial=False, prepare_sandbox=True, agentflow_cfg=agentflow_cfg)
     agent_flow_mod.AgentFlow._init_agent_worker_pool(flow)
-    assert created == {"num_workers": 8, "max_concurrency": 256}
+    assert created == {"num_workers": 8, "max_concurrency": 512}
 
 
 def test_partial_rollout_without_prepare_sandbox_is_rejected():
