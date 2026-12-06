@@ -99,6 +99,15 @@ class RolloutWorker(ABC):
             requests.RequestException: If the request fails for any reason, including timeout.
         """
 
+    def get_engine_metrics(self) -> dict:
+        """Return raw engine metrics for rollout extensions.
+
+        Concrete backends may return a dict such as
+        ``{"server_info": {...}, "prometheus": "..."}``. Extensions parse the
+        raw payload in the driver; the default is empty.
+        """
+        return {}
+
     @abstractmethod
     def shutdown(self):
         """Shutdown the inference engine and clean up resources."""

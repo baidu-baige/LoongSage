@@ -138,6 +138,25 @@ Controls the SGLang inference cluster, the sampler, filters and eval.
 | `sglang_replicas.decode.num_gpus_per_replica` | `8` | GPUs per decode replica. |  |
 | `sglang_replicas.decode.sglang_args` | `{disable_cuda_graph: false}` | Overrides `rollout.sglang_args` for the decode replica (decode usually wants CUDA graph on). | Only affects the decode replica. |
 
+#### Speculative rollout extension (`speculative.rollout`)
+
+Activate with `rollout.extensions: [speculative]`. P1 is serving-only: the
+draft stays frozen and only the target model is updated.
+
+| Field | Default | Description | Constraints |
+| --- | --- | --- | --- |
+| `speculative.rollout.algorithm` | `null` | `eagle`, `eagle3`, `nextn`, `standalone`, `ngram`, `dflash`, `dspark`, `uno`. | Required when the extension is active. |
+| `speculative.rollout.draft_model_path` | `null` | Draft checkpoint path. | Required for eagle/eagle3/standalone/dflash/dspark; optional for nextn/ngram. |
+| `speculative.rollout.draft_load_format` | `auto` | Draft load format. | Do not inherit `rollout.sglang_args.load_format: dummy`, or the draft is random. |
+| `speculative.rollout.num_steps` / `eagle_topk` / `num_draft_tokens` | `null` | SGLang speculative knobs. | Positive when set. |
+| `speculative.rollout.options` | `{}` | Other `speculative_*` SGLang `ServerArgs` fields. | Unknown keys are rejected. |
+| `speculative.rollout.metrics.enabled` | `true` | Collect acceptance metrics. | Requires SGLang `enable_metrics`. |
+| `speculative.rollout.allow_unverified_combinations` | `false` | Opt in to R3/multimodal combinations. | Default rejects them. |
+| `rollout.extensions` | `[]` | Registered rollout extension names. | e.g. `[speculative]`. |
+
+With PD disaggregation, prefill replicas drop the entire `speculative_*` family;
+only decode/regular replicas run speculative decoding.
+
 ### 4.3 sampler / filter / eval
 
 | Field | Default | Description | Constraints |

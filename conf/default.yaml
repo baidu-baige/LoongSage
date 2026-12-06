@@ -97,7 +97,27 @@ multimodal:
   enable: false
   modalities: [image]     # only image is implemented; video / audio are reserved
 
+# Speculative decoding rollout acceleration (P1). Activate with
+# rollout.extensions: [speculative]. Draft/MTP joint training is tracked in
+# issue #105; P1 keeps the draft frozen and only updates the target model.
+speculative:
+  rollout:
+    algorithm: null          # eagle|eagle3|nextn|standalone|ngram|dflash|dspark|uno
+    draft_model_path: null   # required for eagle/eagle3/standalone/dflash/dspark
+    draft_model_revision: null
+    # Do not inherit rollout.sglang_args.load_format=dummy: the draft is not
+    # synced in P1, so it must load real weights from its checkpoint.
+    draft_load_format: auto
+    num_steps: null
+    eagle_topk: null
+    num_draft_tokens: null
+    options: {}              # other speculative_* SGLang ServerArgs fields
+    metrics:
+      enabled: true
+    allow_unverified_combinations: false
+
 rollout:
+  extensions: []              # registered RolloutExtension names, e.g. [speculative]
   partial: false
   mask_offpolicy_in_partial_rollout: false
   use_fault_tolerance: false

@@ -199,6 +199,39 @@ class SglangEngine(RolloutWorker):
         response.raise_for_status()
         return True
 
+    @override
+    def get_engine_metrics(self) -> dict:
+        """Return raw SGLang metrics for rollout extensions.
+
+        Collects node-0 only. ``/get_server_info`` is tried first; ``/metrics``
+        is a GET endpoint and is mounted only when ``enable_metrics=true``.
+        Failures are debug-logged and never fail the training step.
+        """
+        if self.node_rank != 0:
+            return {}
+
+        base_url = f"http://{self.server_host}:{self.server_port}"
+        result: dict = {}
+        try:
+            response = requests.get(
+                f"{base_url}/get_server_info",
+                headers=admin_auth_headers(),
+                timeout=2.0,
+            )
+            if response.status_code == 200:
+                result["server_info"] = response.json()
+        except Exception as exc:
+            logger.debug("Failed to fetch /get_server_info: %s", exc)
+
+        try:
+            response = requests.get(f"{base_url}/metrics", timeout=2.0)
+            if response.status_code == 200:
+                result["prometheus"] = response.text
+        except Exception as exc:
+            logger.debug("Failed to fetch /metrics: %s", exc)
+
+        return result
+
     def _flush_cache(self, timeout: float = 30.0):
         """Flush the cache of the server."""
         if self.node_rank != 0:
@@ -234,7 +267,7 @@ class SglangEngine(RolloutWorker):
 
 
     @override
-    def update_weights_from_channel(self, meta_dict: dict):
+    def update_weights_from_channel(self, meta_dict: dict, selector: str = "target"):
         """Pull new weights over the already-established transfer-mesh channel.
 
         The weights arrive through SGLang's /update_weights_from_tensor with the
@@ -244,7 +277,10 @@ class SglangEngine(RolloutWorker):
 
         Args:
             meta_dict: The ChannelMeta dict, plus the ``weight_version`` label.
+            selector: Single SGLang weight-update selector: target, draft, or all.
         """
+        if selector not in ("target", "draft", "all"):
+            raise ValueError(f"Invalid weight-update selector {selector!r}")
         meta_dict = dict(meta_dict)
         weight_version = meta_dict.pop("weight_version")
         # Ensure the prefix/KV cache computed under the old weights is dropped before
@@ -254,16 +290,17 @@ class SglangEngine(RolloutWorker):
         # marker is cleared afterwards so the next version flushes exactly once.
         if not self._cache_flushed:
             self._flush_cache()
-        # selector="target": the draft runner would call the loader again and wait for a
-        # second stream the trainer never sends.
-        self._make_request("begin_weight_update", {"selector": "target"}, timeout=600.0)
+        # The selector is single-valued. "target" avoids the draft runner waiting for a
+        # second weight stream that the trainer never sends; "all" expects the trainer to
+        # send target+draft tensors in one stream.
+        self._make_request("begin_weight_update", {"selector": selector}, timeout=600.0)
         try:
             result = self._make_request(
                 "update_weights_from_tensor",
                 {
                     "serialized_named_tensors": encode_channel_meta(meta_dict, self.tp_size),
                     "load_format": LOADER_FQN,
-                    "selector": "target",
+                    "selector": selector,
                     "weight_version": weight_version,
                 },
                 timeout=600.0,
