@@ -26,6 +26,7 @@ from coda.controller.rollout_manager import RolloutManager
 from coda.controller.teacher_manager import TeacherManager
 from coda.controller.sft_sampler import SFTSampler, validate_config
 from coda.backends.rollout_extension import build_rollout_extensions
+from coda.backends.train_extension import build_train_extensions
 from coda.transfer_mesh import ChannelMeta
 from coda.utils.checkpoint_utils import get_tracker_file, resolve_dist_ckpt_dir, should_save
 from coda.utils.tracking import configure_tracking, time_marker, TimeMarkerAcc, track
@@ -213,6 +214,9 @@ class Trainer:
         # Resolve rollout extensions before any GPU placement so unknown names,
         # field errors, and known incompatibilities fail fast.
         self.rollout_extensions = build_rollout_extensions(self.config)
+        # Train extensions are resolved in every TrainWorker as well; validating
+        # here turns a typo into a seconds-long failure instead of a GPU-hour one.
+        self.train_extensions = build_train_extensions(self.config)
 
     def _validate_read_only_ckpt_paths(self) -> None:
         """Fail fast on unusable ref / teacher dist checkpoint dirs.

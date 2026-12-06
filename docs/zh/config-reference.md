@@ -157,6 +157,22 @@ Sandbox 后端配置属于数据源，可在单数据源模板 `data_source.sand
 PD 分离时，prefill replica 会删除整个 `speculative_*` 参数族，只有 decode/regular
 运行投机解码。
 
+#### 投机解码联合训练（`speculative.train`，脚手架）
+
+P2 脚手架，跟踪 issue #105。需要 `trainer.extensions: [speculative]`。
+MTP loss、draft checkpoint/export、selector `all` 和 RAR 尚未实现，启用后会在启动时
+抛 `NotImplementedError`。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `speculative.train.enable` | `false` | 训练扩展激活时必须为 true。 |
+| `speculative.train.draft_type` | `mtp` | `mtp` / `nextn`（eagle/dspark 预留）。 |
+| `speculative.train.draft_mode` | `param_group` | 仅 `param_group`；`separate_model` 预留。 |
+| `speculative.train.mtp_num_layers` | `1` | MTP 深度。 |
+| `speculative.train.loss_weight` / `lr` / `weight_decay` / `warmup_steps` | `1.0` / `null` / `0.0` / `0` | draft loss 与优化器参数。 |
+| `speculative.train.rar.enable` | `false` | Rollout Anchor Replay（预留）。 |
+| `speculative.train.metrics.enabled` | `true` | draft 指标（预留）。 |
+
 ### 4.3 sampler / filter / eval
 
 | 参数 | 默认 | 说明 | 约束 |

@@ -15,6 +15,7 @@ from megatron.core import parallel_state
 from coda.transfer_mesh import ChannelMeta, create_sender_channel
 
 from coda.backends.megatron.megatron_train_worker import MegatronTrainWorker
+from coda.backends.train_extension import build_train_extensions
 from coda.backends.megatron.checkpoint import async_calls, load_model_weights
 from coda.utils.tensor_backuper import TensorBackuper
 from coda.utils.memory_utils import print_memory, clear_memory
@@ -88,6 +89,10 @@ class MegatronActorWorker(MegatronTrainWorker):
                 )
 
         return config
+
+    def _build_train_extensions(self, config):
+        """Actor role: resolve train-side extensions such as speculative draft training."""
+        return build_train_extensions(config)
 
     @override
     def init(self, config, master_addr, master_port):
@@ -645,6 +650,9 @@ class MegatronActorWorker(MegatronTrainWorker):
             return
         for key in ("m2po_metrics", "is_metrics", "kl_metrics", "adv_metrics"):
             metrics.update(rollout_data.get(key, {}))
+        for extension in getattr(self, "train_extensions", []):
+            if extension.collect_metrics(self.config):
+                metrics.update(extension.step_metrics() or {})
         metrics["perf/train_memory_allocated_max"] = \
             round(torch.cuda.max_memory_allocated() / (1024 * 1024 * 1024), 2)
         metrics["perf/train_memory_reserved_max"] = \

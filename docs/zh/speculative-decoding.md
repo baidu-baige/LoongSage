@@ -72,6 +72,7 @@ driver 从 node-0 engine 采集原始 `/get_server_info` 与 `/metrics`，上报
 ## 限制
 
 - draft 冻结；长跑 RL 中 target 策略漂移会降低 acceptance，联合训练见 #105。
+  P2 脚手架当前会抛 `NotImplementedError`，尚不可用。
 - R3（`trainer.use_rollout_routing_replay`）与多模态默认拒绝；验证后再设置
   `speculative.rollout.allow_unverified_combinations: true`。
 - Score Centering 要求关闭投机解码。

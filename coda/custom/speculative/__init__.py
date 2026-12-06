@@ -5,3 +5,4 @@ extension in ``train.py``.
 """
 
 from . import rollout as _rollout  # noqa: F401
+from . import train as _train  # noqa: F401

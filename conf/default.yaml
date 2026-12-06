@@ -116,6 +116,23 @@ speculative:
       enabled: true
     allow_unverified_combinations: false
 
+  # P2 joint training scaffold (#105). Activate with trainer.extensions:
+  # [speculative]; the backend is not implemented yet and currently fails fast.
+  train:
+    enable: false
+    draft_type: mtp           # mtp|nextn (eagle/dspark reserved)
+    draft_mode: param_group   # param_group (separate_model reserved)
+    mtp_num_layers: 1
+    loss_weight: 1.0
+    lr: null
+    weight_decay: 0.0
+    warmup_steps: 0
+    rar:
+      enable: false
+      fallback: high_entropy
+    metrics:
+      enabled: true
+
 rollout:
   extensions: []              # registered RolloutExtension names, e.g. [speculative]
   partial: false
@@ -352,6 +369,7 @@ algorithm:
     update_interval: -1    # N <=0 ref frozen; N=refresh ref from current policy every N steps (ref<-actor)
 
 trainer:
+  extensions: []              # registered TrainExtension names, e.g. [speculative]
   backend: megatron
   num_nodes: 1
   num_gpus_per_node: 8

@@ -73,7 +73,8 @@ sampled at the rollout/weight-version boundary; failures only log a warning.
 ## Limitations
 
 - The draft is frozen. Long RL runs can reduce acceptance length as the target
-  policy drifts; joint draft training is issue #105.
+  policy drifts; joint draft training is issue #105. The P2 scaffold currently
+  raises `NotImplementedError` (it is not usable yet).
 - R3 (`trainer.use_rollout_routing_replay`) and multimodal are rejected by
   default. Set `speculative.rollout.allow_unverified_combinations: true` only
   after validating their interaction.

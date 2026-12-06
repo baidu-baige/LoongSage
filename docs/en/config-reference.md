@@ -157,6 +157,22 @@ draft stays frozen and only the target model is updated.
 With PD disaggregation, prefill replicas drop the entire `speculative_*` family;
 only decode/regular replicas run speculative decoding.
 
+#### Speculative joint training (`speculative.train`, scaffold)
+
+P2 scaffold tracked in #105. Requires `trainer.extensions: [speculative]`.
+The MTP loss, draft checkpoint/export, selector `all`, and RAR are not
+implemented yet, so enabling it raises `NotImplementedError` at startup.
+
+| Field | Default | Description |
+| --- | --- | --- |
+| `speculative.train.enable` | `false` | Must be true when the train extension is active. |
+| `speculative.train.draft_type` | `mtp` | `mtp` / `nextn` (eagle/dspark reserved). |
+| `speculative.train.draft_mode` | `param_group` | `param_group` only; `separate_model` reserved. |
+| `speculative.train.mtp_num_layers` | `1` | Number of MTP depths. |
+| `speculative.train.loss_weight` / `lr` / `weight_decay` / `warmup_steps` | `1.0` / `null` / `0.0` / `0` | Draft loss and optimizer knobs. |
+| `speculative.train.rar.enable` | `false` | Rollout Anchor Replay (reserved). |
+| `speculative.train.metrics.enabled` | `true` | Draft metrics (reserved). |
+
 ### 4.3 sampler / filter / eval
 
 | Field | Default | Description | Constraints |
