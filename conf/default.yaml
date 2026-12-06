@@ -311,7 +311,7 @@ algorithm:
     upper_bound: ??? # 2 for token-level clipping, 1.0001 for geometric-level clipping
   score_centering: # requires policy_loss=reinforce; composes with is_correction at level=token
     enable: false           
-    topk: 128 # sampler top-k log-probs recorded per response token; the paper's default (32 lags in some settings); sampling top_k must be ≤ this
+    topk: 128 # sampler top-k log-probs recorded per response token; the paper's default (32 lags in some settings)
 
   opsm:
     enable: false

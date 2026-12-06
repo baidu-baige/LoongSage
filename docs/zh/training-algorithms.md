@@ -44,7 +44,7 @@
 | IS correction | `algorithm.is_correction.enable` | 按 `π_old / π_rollout` 对逐 token loss 加权，权重越界时裁剪或屏蔽 | 与 `trainer.use_rollout_log_probs: true` 互斥 |
 | M2PO | `algorithm.m2po.enable` | 在整批范围内屏蔽 `(log(π_old/π_rollout))²` 最大的 token，直至剩余 token 的平均二阶矩降到 `threshold`（默认 0.04）以下 | 同上 |
 | OPSM | `algorithm.opsm.enable` | 当序列满足 `advantage < 0` 且序列级 KL 超过 `delta`（默认 0.1）时，丢弃该序列的梯度（分母保持不变） | 无 |
-| Score centering | `algorithm.score_centering.enable` | 从被采样 token 的 score 中减去它在推理分布下的期望，抵消训推失配带来的漂移（[arXiv:2609.20807](https://arxiv.org/abs/2609.20807)） | 需 `policy_loss: reinforce`；不能与 M2PO、OPSM、OPD 同时开；与 IS correction 组合时只支持 `level: token`；采样只允许不超过 `topk` 的 `top_k` 截断（见[配置参考 §9.5](./config-reference.md)） |
+| Score centering | `algorithm.score_centering.enable` | 从被采样 token 的 score 中减去它在推理分布下的期望，抵消训推失配带来的漂移（[arXiv:2609.20807](https://arxiv.org/abs/2609.20807)） | 需 `policy_loss: reinforce`；不能与 M2PO、OPSM、OPD 同时开；与 IS correction 组合时只支持 `level: token`；采样不能截断（`top_k = -1`，不设 `top_p` / `min_p`；见[配置参考 §9.5](./config-reference.md)） |
 
 IS correction 的行为由两个维度组合而成：
 
@@ -52,6 +52,22 @@ IS correction 的行为由两个维度组合而成：
 - `action`：越界处理，`clip` 将权重钳位到 `[lower_bound, upper_bound]`，`mask` 额外将越界 token（或整条序列）从 loss 的分子与分母中同时剔除。
 
 在非 pure-GKD、且训练侧计算了 `old_log_probs` 时，框架会上报训推不一致指标 `train/is_approx_k3_kl`；`train/is_clip_ratio` 和 `train/is_nan_ratio` 仅在 IS correction 启用时上报。
+
+Score centering 开启后，逐 token loss 为
+
+$$
+\mathcal L_t=-A_t\Big(\mathrm{sg}[w_y]\log p_y-\sum_{v\in H}\mathrm{sg}\big[q_v w_v-\mathrm{scale}\cdot p_v\big]\log p_v\Big)
+$$
+
+其中 `p`、`q` 分别是训练端与推理端的全词表分布，`y` 是被采样 token，`H` 是推理端记录的 top-k，`w = f(p / q)` 是 IS 权重（未开 IS correction 时恒为 1），`f` 是 IS 权重函数，`sg` 表示不回传梯度。`scale = ρ·f(1/ρ)`，`ρ = q_tail / p_tail`，`q_tail`、`p_tail` 是 top-k 之外的质量（下限 `1e-6`）。尾部按 `q_v ≈ ρ·p_v` 建模，因此只需计算 top-k 上的 k 项。
+
+与 IS correction 组合时：
+
+- 权重为 `w = f(p / q)`，`p` 取当前训练前向的概率且不回传梯度：`action: clip` 时 `f(r) = clamp(r, lower_bound, upper_bound)`，`action: mask` 时 `f(r) = r·1[lower_bound ≤ r ≤ upper_bound]`。被采样 token、top-k 内每个 token 各用自己的比值，尾部用质量比 `1/ρ`。
+- `action: mask` 只把越界 token 的权重置 0，不把它从 loss 的分母里剔除：按采样结果筛选 token 会破坏中心化项所依赖的期望。
+- 权重在 loss 内由当前 logits 算出，forward-only 不为 score centering 额外计算任何量；`train/is_clip_ratio` 等 IS 指标仍按 `π_old / q` 统计。
+
+Score centering 本身不使用 `π_old`。未开 IS correction 时可以设 `trainer.use_rollout_log_probs: true` 省掉 forward-only，代价是不再上报 `train/is_approx_k3_kl`。
 
 ### 1.4.正则项
 

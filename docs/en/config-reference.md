@@ -347,10 +347,9 @@ When enabled, startup checks that:
 
 - `algorithm.policy_loss` is `reinforce`; a clipped surrogate is piecewise and cannot be corrected by an additive term.
 - `algorithm.m2po`, `algorithm.opsm` and `opd` are disabled.
-- `algorithm.is_correction`, if enabled, uses `level: token`; its exclusion with `trainer.use_rollout_log_probs: true` still holds.
+- `algorithm.is_correction`, if enabled, uses `level: token`; its exclusion with `trainer.use_rollout_log_probs: true` still holds. Its weights are then applied inside the score centering loss, and `action: mask` zeroes the weight of an out-of-bound token instead; see [Training Algorithms §1.3](./training-algorithms.md).
 - With `rollout.partial` or `fully_async.enable`, enabling `is_correction` is recommended: the paper finds score centering alone performs poorly under heavy staleness and recommends combining it with TIS or MIS.
-- No data source's `completion_params` truncates or rewrites the sampling distribution: `top_p < 1`, `min_p > 0`, repetition / frequency / presence penalty, `min_new_tokens`, `logit_bias`, `json_schema` / `regex` / `ebnf` / `structural_tag` are rejected; `stop` is fine.
-- Sampling `top_k` is `-1` or `2 ≤ top_k ≤ algorithm.score_centering.topk`: the recorded top-k must cover every token that can be sampled, so the trainer can renormalize it into the actual sampling distribution; `top_k = 1` is greedy and centering zeroes its gradient.
+- No data source's `completion_params` truncates or rewrites the sampling distribution: `top_k ≠ -1`, `top_p < 1`, `min_p > 0`, repetition / frequency / presence penalty, `min_new_tokens`, `logit_bias`, `json_schema` / `regex` / `ebnf` / `structural_tag` are rejected; `stop` is fine. SGLang returns log-probs of the full softmax, so under truncation the recorded `q` is not the distribution the token was sampled from.
 - `SGLANG_RETURN_ORIGINAL_LOGPROB=1` is not set when `trainer.temperature ≠ 1`.
 - Speculative decoding (`sglang_args.speculative_algorithm`) is not enabled.
 

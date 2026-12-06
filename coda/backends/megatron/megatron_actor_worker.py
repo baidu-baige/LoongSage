@@ -515,7 +515,7 @@ class MegatronActorWorker(MegatronTrainWorker):
         # only last pp stage needs to compute m2po
         if old_log_probs is None:
             return {}
-        
+
         rollout_log_probs = rollout_data.get("rollout_log_probs")
         loss_masks = rollout_data.get("loss_masks")
         raw_loss_masks = rollout_data.get("raw_loss_masks")
@@ -587,9 +587,11 @@ class MegatronActorWorker(MegatronTrainWorker):
         is_metrics["train/is_approx_k3_kl"] = approx_k3_kl
         is_metrics["train/is_logprob_abs_diff"] = logprob_abs_diff
 
-        # Always report metrics; only apply weights/masks to loss when enabled
+        # Always report metrics; only apply weights/masks to loss when enabled. Score centering
+        # applies the IS weights inside its own loss (sampled token, head and tail) and, for
+        # action=mask, zeroes the weight of an out-of-bound token instead of dropping it from the mask.
         result = {"is_metrics": is_metrics}
-        if self.config.algorithm.is_correction.enable:
+        if self.config.algorithm.is_correction.enable and not self.config.algorithm.score_centering.enable:
             result["is_weights"] = is_weights
             result["loss_masks"] = [
                 new_mask * loss_mask

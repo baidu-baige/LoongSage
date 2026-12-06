@@ -18,13 +18,15 @@ from megatron.core import parallel_state as mpu
 from omegaconf import DictConfig
 
 from coda.algorithms.policy_loss import compute_policy_loss
+from coda.algorithms.score_centering import score_centering_loss
 from coda.algorithms.kl_policy import compute_approx_kl
 from coda.backends.megatron.kl_ctx import KLCtx
 from coda.backends.megatron.logits_utils import compute_entropy, compute_log_probs
+from coda.backends.megatron.vocab_parallel_score_centering import compute_vocab_parallel_centered_log_probs
 from coda.algorithms.off_policy_seq_masking import compute_opsm_mask
 from coda.utils.types import RolloutBatch
 from coda.backends.megatron.cp_utils import (
-    prepare_packed_seq_params,
+    prepare_packed_targets,
     gather_and_slice_response,
 )
 from megatron.core.packed_seq_params import PackedSeqParams
@@ -117,21 +119,17 @@ def loss_function(
     gkd_ratio = config.opd.gkd_ratio if config.opd.enable else 0.0
     pure_gkd = gkd_ratio == 1.0
     if not pure_gkd:
-        target_list = [
-            torch.cat([t[1:], t.new_full((1,), 0)])
-            for t in batch["tokens"]
-        ]
-        packed_targets, _ = prepare_packed_seq_params(
-            target_list, cp_partition_mode=cp_partition_mode,
-        )
+        packed_targets = prepare_packed_targets(batch["tokens"], cp_partition_mode=cp_partition_mode)
 
+        score_centering_enabled = config.algorithm.score_centering.enable
         log_probs_list = compute_log_probs(
             packed_targets,
             batch["total_lengths"],
             batch["response_lengths"],
             # compute_log_probs mutates logits in-place; clone only when the KL
-            # path below (gkd_ratio > 0) still needs the original output_tensor.
-            output_tensor.clone() if gkd_ratio > 0 else output_tensor,
+            # path below (gkd_ratio > 0) or score centering still needs the
+            # original output_tensor.
+            output_tensor.clone() if gkd_ratio > 0 or score_centering_enabled else output_tensor,
             temperature=temperature,
             cp_partition_mode=cp_partition_mode,
         )
@@ -182,6 +180,15 @@ def loss_function(
 
         if is_weights is not None:
             per_token_loss = [l * w for l, w in zip(per_token_loss, is_weights)]
+
+        # Score centering: -A * centered_log_probs, where centered_log_probs = sg[w_y] * log p_y - correction.
+        # Its IS weights cover the sampled token, the head and the tail and come from the current logits,
+        # so no precomputed is_weights reach this branch.
+        if score_centering_enabled:
+            centered_log_probs = compute_vocab_parallel_centered_log_probs(
+                config, batch, output_tensor, packed_targets
+            )
+            per_token_loss = score_centering_loss(batch["advantages"], centered_log_probs)
 
         pg_loss = _aggregate_loss(per_token_loss, loss_masks, loss_agg_mode)
         rl_loss = pg_loss

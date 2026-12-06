@@ -44,7 +44,7 @@ The following mechanisms all target train-inference inconsistency (the deviation
 | IS correction | `algorithm.is_correction.enable` | Weights the per-token loss by `π_old / π_rollout`, clipping or masking when the weight goes out of bounds | Mutually exclusive with `trainer.use_rollout_log_probs: true` |
 | M2PO | `algorithm.m2po.enable` | Masks the tokens with the largest `(log(π_old/π_rollout))²` across the whole batch until the average second moment of the remaining tokens drops below `threshold` (default 0.04) | Same as above |
 | OPSM | `algorithm.opsm.enable` | When a sequence satisfies `advantage < 0` and its sequence-level KL exceeds `delta` (default 0.1), the gradient of that sequence is discarded (the denominator stays unchanged) | None |
-| Score centering | `algorithm.score_centering.enable` | Subtracts the expected score under the inference distribution from the sampled token's score, canceling the drift that train-inference mismatch adds ([arXiv:2609.20807](https://arxiv.org/abs/2609.20807)) | Requires `policy_loss: reinforce`; cannot be combined with M2PO, OPSM or OPD; with IS correction only `level: token`; sampling may only be truncated by a `top_k` no larger than `topk` (see [Config reference §9.5](./config-reference.md)) |
+| Score centering | `algorithm.score_centering.enable` | Subtracts the expected score under the inference distribution from the sampled token's score, canceling the drift that train-inference mismatch adds ([arXiv:2609.20807](https://arxiv.org/abs/2609.20807)) | Requires `policy_loss: reinforce`; cannot be combined with M2PO, OPSM or OPD; with IS correction only `level: token`; sampling must be untruncated (`top_k = -1`, no `top_p` / `min_p`; see [Config reference §9.5](./config-reference.md)) |
 
 The behavior of IS correction is composed of two dimensions:
 
@@ -52,6 +52,22 @@ The behavior of IS correction is composed of two dimensions:
 - `action`: out-of-bound handling, `clip` clamps the weight into `[lower_bound, upper_bound]`, `mask` additionally removes the out-of-bound tokens (or the whole sequence) from both the numerator and the denominator of the loss.
 
 When not in pure-GKD and `old_log_probs` has been computed on the training side, the framework reports the train-inference mismatch metric `train/is_approx_k3_kl`; `train/is_clip_ratio` and `train/is_nan_ratio` are reported only when IS correction is enabled.
+
+With score centering enabled, the per-token loss is
+
+$$
+\mathcal L_t=-A_t\Big(\mathrm{sg}[w_y]\log p_y-\sum_{v\in H}\mathrm{sg}\big[q_v w_v-\mathrm{scale}\cdot p_v\big]\log p_v\Big)
+$$
+
+where `p` and `q` are the full-vocabulary training and inference distributions, `y` the sampled token, `H` the top-k recorded by the inference engine, `w = f(p / q)` the IS weights (all 1 without IS correction), `f` the IS weight function, and `sg` stops the gradient. `scale = ρ·f(1/ρ)` with `ρ = q_tail / p_tail`, where `q_tail` and `p_tail` are the mass outside the top-k (floored at `1e-6`). The tail is modeled as `q_v ≈ ρ·p_v`, so only the k top-k terms are computed.
+
+Combined with IS correction:
+
+- The weights are `w = f(p / q)`, with `p` the probability of the current training forward under stop-gradient: `f(r) = clamp(r, lower_bound, upper_bound)` for `action: clip` and `f(r) = r·1[lower_bound ≤ r ≤ upper_bound]` for `action: mask`. The sampled token and every top-k token use their own ratio, and the tail uses the mass ratio `1/ρ`.
+- `action: mask` only zeroes the weight of an out-of-bound token and keeps it in the loss denominator: selecting tokens by their sampled outcome would break the expectation the centering term relies on.
+- The weights are computed inside the loss from the current logits, so the forward-only pass computes nothing extra for score centering; IS metrics such as `train/is_clip_ratio` are still measured on `π_old / q`.
+
+Score centering itself does not use `π_old`. Without IS correction, `trainer.use_rollout_log_probs: true` can skip the forward-only pass, at the cost of no longer reporting `train/is_approx_k3_kl`.
 
 ### 1.4. Regularization Terms
 

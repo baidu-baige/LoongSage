@@ -225,7 +225,8 @@ def get_rollout_data(rollout_data_ref) -> RolloutBatch:
         rollout_data.update(critic_data)
 
     device = torch.cuda.current_device()
-    # rollout_routed_experts stays on CPU; setup_routing_replay moves it per micro-batch.
+    # Keep rollout_routed_experts and rollout top-k rows on CPU. Each is moved to the GPU
+    # only for the current micro-batch by setup_routing_replay or score centering.
     for field in (
         "tokens", "loss_masks", "rollout_log_probs", "raw_loss_masks",
         *teacher_tensor_fields, *critic_tensor_fields,

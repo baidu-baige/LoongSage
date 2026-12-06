@@ -342,7 +342,11 @@ def _gc_paused():
 def _decode_flat_top_logprobs(meta: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Pop SGLang's flat base64 output top log-probs into ``[n, k]`` int32 ids / float32 log-probs.
 
-    Requested with ``return_flat_raw_output_top_logprobs`` + ``return_flat_raw_top_logprobs_b64``.
+    Requested with ``return_flat_raw_output_top_logprobs`` + ``return_flat_raw_top_logprobs_b64``:
+    shipping two contiguous binary buffers instead of ``n * k`` nested JSON ``[logprob, id, text]``
+    lists halves the wire payload, preserves exact IEEE-754 float32 values (including ``-inf``),
+    and keeps ``orjson.loads`` to two strings instead of a large num of Python float/int/list objects.
+    Popping from ``meta`` releases the base64 strings once decoded so both copies do not coexist.
     """
     keys = ("val_flat_b64", "idx_flat_b64", "val_flat_b64_dtype", "idx_flat_b64_dtype", "shape", "null_prefix")
     fields = {key: meta.pop(f"output_top_logprobs_{key}", None) for key in keys}
@@ -353,7 +357,8 @@ def _decode_flat_top_logprobs(meta: dict[str, Any]) -> tuple[torch.Tensor, torch
             f"unsupported flat top logprob dtypes {fields['val_flat_b64_dtype']!r} / {fields['idx_flat_b64_dtype']!r}"
         )
     num_rows, k = fields["shape"]
-    # Every generated token has a top-k row; a null prefix only arises on the prompt side.
+    # Shared schema with prompt top-logprobs (where skipped leading positions are stripped into
+    # null_prefix); every generated token is sampled from a distribution, so null_prefix is 0.
     if fields["null_prefix"]:
         raise ValueError(f"output top logprobs have {fields['null_prefix']} leading positions without a row")
     if not num_rows:
@@ -365,8 +370,12 @@ def _decode_flat_top_logprobs(meta: dict[str, Any]) -> tuple[torch.Tensor, torch
 
 
 def _flat_b64_tensor(b64: str, dtype: torch.dtype, num_rows: int, k: int) -> torch.Tensor:
-    """``[num_rows, k]`` tensor over the decoded bytes, without another copy."""
-    # bytearray: frombuffer over read-only bytes would give a read-only tensor.
+    """Decode base64 into a ``[num_rows, k]`` tensor with a single write and no extra copy.
+
+    ``pybase64`` SIMD-decodes directly into a writable ``bytearray`` that ``torch.frombuffer``
+    reuses as tensor storage, avoiding per-element Python unboxing and the extra copy or
+    read-only tensor warning that ``bytes`` from ``b64decode`` would incur.
+    """
     return torch.frombuffer(pybase64.b64decode_as_bytearray(b64), dtype=dtype).view(num_rows, k)
 
 

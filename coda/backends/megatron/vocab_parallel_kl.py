@@ -22,24 +22,9 @@ import math
 import torch
 import torch.distributed as dist
 from megatron.core.fusions.fused_cross_entropy import calculate_logits_max
-from megatron.core.parallel_state import (
-    get_tensor_model_parallel_group,
-    get_tensor_model_parallel_rank,
-    get_tensor_model_parallel_world_size,
-)
-from megatron.core.tensor_parallel.utils import VocabUtility
+from megatron.core.parallel_state import get_tensor_model_parallel_group
 
-
-# ══════════════════════════════════════════════════════════════
-# Helpers
-# ══════════════════════════════════════════════════════════════
-
-def _get_local_vocab_range(partition_vocab_size: int):
-    rank = get_tensor_model_parallel_rank()
-    world_size = get_tensor_model_parallel_world_size()
-    return VocabUtility.vocab_range_from_per_partition_vocab_size(
-        partition_vocab_size, rank, world_size
-    )
+from coda.backends.megatron.logits_utils import map_global_vocab_ids_to_local
 
 
 # ══════════════════════════════════════════════════════════════
@@ -73,10 +58,9 @@ class VocabParallelTopkKL(torch.autograd.Function):
         Q_full.div_(sum_exp.unsqueeze(-1))
 
         # Map topk indices to local partition
-        vocab_start, vocab_end = _get_local_vocab_range(partition_vocab_size)
-        topk_in_vocab = (target_topk_indices >= vocab_start) & (target_topk_indices < vocab_end)
-        topk_idx_local = (target_topk_indices - vocab_start).clone()
-        topk_idx_local[~topk_in_vocab] = 0
+        topk_idx_local, topk_in_vocab = map_global_vocab_ids_to_local(
+            target_topk_indices, partition_vocab_size
+        )
 
         # Teacher P (local pieces only)
         P_topk_part = torch.exp(target_topk_logps).clone()
@@ -261,10 +245,9 @@ class VocabParallelTopkJSD(torch.autograd.Function):
         Q_full.div_(sum_exp.unsqueeze(-1))
 
         # Map topk to local partition
-        vocab_start, vocab_end = _get_local_vocab_range(partition_vocab_size)
-        topk_in_vocab = (target_topk_indices >= vocab_start) & (target_topk_indices < vocab_end)
-        topk_idx_local = (target_topk_indices - vocab_start).clone()
-        topk_idx_local[~topk_in_vocab] = 0
+        topk_idx_local, topk_in_vocab = map_global_vocab_ids_to_local(
+            target_topk_indices, partition_vocab_size
+        )
 
         # Teacher P_topk
         P_topk = torch.exp(target_topk_logps).clone()

@@ -353,10 +353,9 @@ OPD（On-Policy Distillation）在 RL 流程中额外挂载若干 teacher 模型
 
 - `algorithm.policy_loss` 必须是 `reinforce`；clipped surrogate 是分段目标，无法用加性项修正。
 - 不能同时开启 `algorithm.m2po`、`algorithm.opsm`、`opd`。
-- 开启 `algorithm.is_correction` 时只支持 `level: token`；它与 `trainer.use_rollout_log_probs: true` 的互斥保持不变。
+- 开启 `algorithm.is_correction` 时只支持 `level: token`；它与 `trainer.use_rollout_log_probs: true` 的互斥保持不变。此时 IS 权重在 score centering 的 loss 内使用，`action: mask` 改为把越界 token 的权重置 0，见[训练算法 §1.3](./training-algorithms.md)。
 - `rollout.partial` 或 `fully_async.enable` 建议打开 `is_correction` ：论文中严重陈旧性下单独使用 score centering 效果差，建议组合 TIS 或 MIS。
-- 每个 data source 的 `completion_params` 不能截断或改写采样分布：`top_p < 1`、`min_p > 0`、repetition / frequency / presence penalty、`min_new_tokens`、`logit_bias`、`json_schema` / `regex` / `ebnf` / `structural_tag` 均会报错；`stop` 不受影响。
-- 采样 `top_k` 只能是 `-1` 或 `2 ≤ top_k ≤ algorithm.score_centering.topk`：记录的 top-k 需覆盖全部可采样 token，训练端才能在其上重新归一化得到实际采样分布；`top_k = 1` 是贪心，中心化后梯度为 0。
+- 每个 data source 的 `completion_params` 不能截断或改写采样分布：`top_k ≠ -1`、`top_p < 1`、`min_p > 0`、repetition / frequency / presence penalty、`min_new_tokens`、`logit_bias`、`json_schema` / `regex` / `ebnf` / `structural_tag` 均会报错；`stop` 不受影响。SGLang 返回的是完整 softmax 的 logprob，截断后记录的 `q` 不是 token 实际的采样分布。
 - `trainer.temperature ≠ 1` 时不能设置 `SGLANG_RETURN_ORIGINAL_LOGPROB=1`。
 - 不支持投机解码（`sglang_args.speculative_algorithm`）。
 

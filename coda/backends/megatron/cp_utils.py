@@ -226,6 +226,17 @@ def prepare_packed_seq_params(
     raise ValueError(f"Unsupported cp_partition_mode: {cp_partition_mode!r}")
 
 
+def prepare_packed_targets(
+    tokens_list: list[torch.Tensor],
+    cp_partition_mode: CPPartitionMode = "zigzag",
+    pad_multiplier: int = 128,
+) -> torch.Tensor:
+    """Shift full sequences left by 1 and CP-pack."""
+    targets = [torch.cat([t[1:], t.new_zeros(1)]) for t in tokens_list]
+    packed, _ = slice_cp_packed(targets, cp_partition_mode, pad_value=0, pad_multiplier=pad_multiplier)
+    return packed
+
+
 def _pad_positions(tensor: torch.Tensor, pad_len: int) -> torch.Tensor:
     """Continue a position arange over padded slots (`[seq]` or `[seq, 3]` MRoPE positions).
 
@@ -391,6 +402,33 @@ def gather_and_reconstruct_cp(
         return result_c
 
     raise ValueError(f"Unsupported cp_partition_mode: {cp_partition_mode!r}")
+
+
+def pack_response_to_cp(
+    flat_response: torch.Tensor,
+    total_lengths: list[int],
+    response_lengths: list[int],
+    pad_value: int,
+    packed_len: int,
+    cp_partition_mode: CPPartitionMode = "zigzag",
+) -> torch.Tensor:
+    """Place concatenated response-space values into their prediction slots and CP-slice.
+
+    Inverse of :func:`gather_and_slice_response`: response token ``r`` goes to full-sequence
+    position ``prompt_len - 1 + r`` (the row whose logits predict it); all other positions
+    and the tail pad up to ``packed_len`` hold ``pad_value``.
+    """
+    full_seqs = []
+    for resp_seq, total_len, response_len in zip(
+        flat_response.split(response_lengths), total_lengths, response_lengths
+    ):
+        full_seq = resp_seq.new_full((total_len, *resp_seq.shape[1:]), pad_value)
+        full_seq[total_len - response_len - 1 : total_len - 1] = resp_seq
+        full_seqs.append(full_seq)
+    packed, _ = slice_cp_packed(full_seqs, cp_partition_mode, pad_value, pad_multiplier=0)
+    # The logits also cover the tail pad that prepare_packed_seq_params appends to the tokens.
+    assert packed.size(0) <= packed_len, f"packed length {packed.size(0)} exceeds logits length {packed_len}"
+    return _pad_seq_dim(packed, packed_len - packed.size(0), pad_value)
 
 
 def gather_and_slice_response(

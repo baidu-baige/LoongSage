@@ -14,6 +14,9 @@ from omegaconf import DictConfig
 _VALID_LEVELS = ("token", "sequence", "geometric")
 _VALID_ACTIONS = ("clip", "mask")
 
+# Bound on IS log-ratios before exponentiation, keeping the weights finite. Shared with score_centering.
+LOG_RATIO_BOUND = 20.0
+
 
 def _compute_correction_weights(
     old_log_probs: list[torch.Tensor],
@@ -44,8 +47,8 @@ def _compute_correction_weights(
 
     for old_lp, rollout_lp, mask_i in zip(old_log_probs, rollout_log_probs, loss_masks):
         delta = old_lp - rollout_lp  # (resp_len,)
-        nan_masks.append(((delta < -20.0) | (delta > 20.0)).float())
-        delta = torch.clamp(delta, min=-20.0, max=20.0)
+        nan_masks.append(((delta < -LOG_RATIO_BOUND) | (delta > LOG_RATIO_BOUND)).float())
+        delta = torch.clamp(delta, min=-LOG_RATIO_BOUND, max=LOG_RATIO_BOUND)
         if level == "token":
             w = delta.exp()
         elif level == "sequence":
