@@ -141,6 +141,13 @@ rollout:
 
 agentflow:
   dump_trajectory_path: ""
+  sandbox_cleanup_timeout_seconds: 60 # Max time spent deleting live sandboxes when the trainer exits.
+  # Ray actors that run agent attempts out of process. Agent work is pure Python, so
+  # doing it in the driver process caps rollout throughput however many trajectories
+  # are in flight. Set 0 to keep agents in the driver process.
+  agent_workers: 8
+  # Thread-pool size inside one agent worker; bounds the trajectories it runs at once.
+  agent_worker_max_concurrency: 512
   router:
     ip: "" # When empty (default), the router auto-resolves to the local machine's routable IP at runtime.
     port: 0 # When zero, the router auto-assigns a free port at runtime.

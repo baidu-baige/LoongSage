@@ -197,14 +197,16 @@ def collect_replay_routers(model_chunk: torch.nn.Module) -> dict[int, RouterRepl
 def _routing_replay_layer_map(model_config, model_chunk: torch.nn.Module):
     """Replay layer-dim size and physical->logical router-index map for ``model_chunk``.
 
-    The rollout engine emits routing per decoder MoE layer, in global decoder order. A GPTModel
-    has one decoder layer per physical layer, so that count equals ``model_config.num_layers`` and
-    a router is indexed by its physical (global) layer id — no remap needed. A HybridModel (e.g.
-    DeepSeek-V4) splits each logical layer into separate attention and MoE physical layers, so
-    ``num_layers`` (physical) overcounts; map each MoE physical layer id to its logical MoE index
-    (its rank among the ``E`` layers of ``hybrid_layer_pattern``).
+    The rollout engine emits routing per decoder layer, in global decoder order (SGLang sizes the
+    buffer by ``num_hidden_layers``; dense layers keep all-zero rows). A GPTModel has one decoder
+    layer per physical layer, so that count equals ``model_config.num_layers`` and a router is
+    indexed by its physical (global) layer id — no remap needed. A HybridModel (DeepSeek-V4,
+    ERNIE 5.5) splits each logical layer into an attention and an MLP physical layer (``E`` MoE or
+    ``-`` dense, e.g. ERNIE's first ``first_k_dense_replace`` layers), so ``num_layers``
+    (physical) overcounts; map each MoE physical layer id to its logical decoder layer index (its
+    rank among the MLP symbols of ``hybrid_layer_pattern``).
 
-    Returns ``(num_layer_dim, None)`` for GPTModel, else ``(num_moe_layers, {physical_id: logical})``.
+    Returns ``(num_layer_dim, None)`` for GPTModel, else ``(num_decoder_layers, {physical_id: logical})``.
     """
     pattern = getattr(model_config, "hybrid_layer_pattern", None)
     if not pattern:
@@ -225,6 +227,7 @@ def _routing_replay_layer_map(model_config, model_chunk: torch.nn.Module):
     for physical_id, symbol in enumerate(pattern):
         if symbol == Symbols.MOE:
             physical_to_logical[physical_id] = logical
+        if symbol in (Symbols.MOE, Symbols.MLP):
             logical += 1
     return logical, physical_to_logical
 
