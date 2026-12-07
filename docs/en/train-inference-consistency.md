@@ -92,4 +92,14 @@ When not in pure-GKD and when the training side has computed `old_log_probs`, th
 | `train/is_clip_ratio`, `train/is_nan_ratio` | The fraction of tokens where the IS weight goes out of bounds and the log-ratio is clamped | A high value means the bounds are too tight or the deviation is too large |
 | `rollout/partial_ratio`, `rollout/partial_span_max` | The fraction of trajectories spanning weight versions and the maximum span | The degree of off-policyness in async / partial scenarios, see [Fully Async Mode](./fully-async-mode.md) |
 
+With score centering enabled, the following per-token means are also reported. They come from the current training forward (`p`) and the recorded inference top-k `H` (`q`), see [Training Algorithms §1.3](./training-algorithms.md):
+
+| Metric | Meaning | Interpretation |
+| --- | --- | --- |
+| `train/sc_kl` | `KL(q̂‖p)` between the inference distribution and the current training distribution, exact on the top-k and with the tail modeled as `ρ·p` | The main train-inference mismatch signal under score centering: always ≥ 0 and 0 only when the two match. Unlike `train/is_approx_k3_kl`, it compares against the current `p` rather than `π_old`, uses the whole top-k instead of the sampled token, and is reported even with `trainer.use_rollout_log_probs: true` |
+| `train/sc_correction` | The centering term `Σ_{v∈H} c_v·log p_v` subtracted from the sampled token's score, signed | 0 when `p = q`. Read mismatch from `train/sc_kl` |
+| `train/sc_rollout_head_mass`, `train/sc_train_head_mass` | Mass of the top-k under `q` and under `p` | Values well below 1 mean the tail model `q_v ≈ ρ·p_v` carries much of the correction; consider a larger `topk` |
+| `train/sc_is_weight` | Mean IS weight `f(p_y / q_y)` of the sampled token under the current `p`; only with IS correction | Far from 1 means IS correction reweights the sampled tokens strongly |
+| `train/sc_is_clip_ratio` | Fraction of tokens whose sampled IS ratio `p_y / q_y` falls outside `[lower_bound, upper_bound]`; only with IS correction | A high value means the bounds are too tight or the deviation is too large |
+
 In practice, for MoE models the recommended baseline is R3 + IS correction.

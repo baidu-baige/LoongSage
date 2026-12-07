@@ -14,8 +14,9 @@ sampling parameters are rejected.
 This module holds the config checks shared by the trainer and the rollout
 engine, and the backend-independent math of the centering term: the stop-gradient
 coefficients of the sampled token and head (:func:`compute_centering_coeffs`),
-the centered score (:func:`compute_centered_log_probs`) and the loss
-(:func:`score_centering_loss`).
+the centered score and its per-token metrics (:func:`compute_centered_log_probs`),
+the loss (:func:`score_centering_loss`) and the reported metrics
+(:func:`score_centering_metrics`).
 
 Per response token with sampled token y, advantage A, the trainer's current
 distribution p, sampler distribution q and recorded head H, the loss is::
@@ -44,6 +45,9 @@ logger = logging.getLogger(__name__)
 
 # Floor on head and tail probability masses to keep divisions well-conditioned.
 MASS_FLOOR = 1e-6
+
+# Per-token metrics reported only when algorithm.is_correction.enable is True.
+_IS_ONLY_METRICS = ("is_weight", "is_clip_ratio")
 
 # Sampling parameters that make the sampled distribution differ from softmax(logits / T).
 # Each entry maps a parameter to the predicate that flags a non-default value.
@@ -177,7 +181,7 @@ def compute_centering_coeffs(
     rollout_log_probs: torch.Tensor,
     head_mask: torch.Tensor,
     eps: float = MASS_FLOOR,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
     """IS weight of the sampled token and the residual that multiplies ``log p`` on the head.
 
     Both use the trainer's current distribution and carry no gradient. The centering term is
@@ -193,8 +197,12 @@ def compute_centering_coeffs(
         eps: floor on tail probability masses.
 
     Returns:
-        ``sampled_is_weights`` [n], ``f(p_y / q_y)``, and ``head_prob_residual`` [n, k],
-        ``q_v * f(p_v / q_v) - scale * p_v``.
+        ``sampled_is_weights`` [n], ``f(p_y / q_y)``; ``head_prob_residual`` [n, k],
+        ``q_v * f(p_v / q_v) - scale * p_v``; and, for monitoring, [n] tensors keyed
+        ``rollout_head_mass`` ``q(H)``, ``train_head_mass`` ``p(H)``, ``kl`` (generalized
+        ``KL(q_hat || p)`` with ``q_hat`` the head of q plus the modelled tail ``rho * p``),
+        ``is_weight`` ``f(p_y / q_y)``, and ``is_clip_ratio`` (``1`` when ``f(p_y / q_y) != p_y / q_y``,
+        ``0`` without IS correction).
     """
     train_head_probs = torch.where(head_mask, train_head_log_probs.exp(), 0.0)
     rollout_head_probs = torch.where(head_mask, rollout_head_log_probs.exp(), 0.0)
@@ -204,13 +212,36 @@ def compute_centering_coeffs(
     head_is_weights, sampled_is_weights = weight_fn(head_is_ratios), weight_fn(sampled_is_ratios)
 
     # Model the sampler tail as the trainer tail rescaled to the sampler's tail mass.
-    train_tail_mass = (1.0 - train_head_probs.sum(dim=-1)).clamp_min(eps)
-    rollout_tail_mass = (1.0 - rollout_head_probs.sum(dim=-1)).clamp_min(eps)
+    train_head_mass, rollout_head_mass = train_head_probs.sum(dim=-1), rollout_head_probs.sum(dim=-1)
+    train_tail_mass = (1.0 - train_head_mass).clamp_min(eps)
+    rollout_tail_mass = (1.0 - rollout_head_mass).clamp_min(eps)
     tail_mass_ratio = rollout_tail_mass / train_tail_mass
     tail_scale = tail_mass_ratio * weight_fn(1.0 / tail_mass_ratio)
 
     head_prob_residual = rollout_head_probs * head_is_weights - tail_scale.unsqueeze(-1) * train_head_probs
-    return sampled_is_weights, head_prob_residual
+    # Generalized KL(q_hat || p) = sum_i (q_i * log(q_i / p_i) - q_i + p_i) over the head and the
+    # floored tail: equals ordinary KL(q_hat || p) when neither tail hits eps, and stays >= 0
+    # (and 0 iff q_hat = p) even when a tail is floored at eps or fp32 sums drift slightly above 1.
+    valid_kl = head_mask & (rollout_head_probs != 0)
+    head_kl = (
+        torch.where(valid_kl, rollout_head_probs * (rollout_head_log_probs - train_head_log_probs), 0.0)
+        - rollout_head_probs
+        + train_head_probs
+    ).sum(dim=-1)
+    tail_kl = rollout_tail_mass * tail_mass_ratio.log() - rollout_tail_mass + train_tail_mass
+    is_clipped = (
+        torch.zeros_like(sampled_is_ratios)
+        if weight_fn is torch.ones_like
+        else (sampled_is_weights != sampled_is_ratios).to(sampled_is_ratios.dtype)
+    )
+    distribution_metrics = {
+        "rollout_head_mass": rollout_head_mass,
+        "train_head_mass": train_head_mass,
+        "kl": (head_kl + tail_kl).clamp_min(0.0),
+        "is_weight": sampled_is_weights,
+        "is_clip_ratio": is_clipped,
+    }
+    return sampled_is_weights, head_prob_residual, distribution_metrics
 
 
 def compute_centered_log_probs(
@@ -222,13 +253,16 @@ def compute_centered_log_probs(
     rollout_log_probs: torch.Tensor,
     head_mask: torch.Tensor,
     eps: float = MASS_FLOOR,
-) -> torch.Tensor:
-    """Per-token centered score ``sg[w_y] * log p_y - sum_v sg[c_v] * log p_v``.
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Per-token centered score ``sg[w_y] * log p_y - sum_v sg[c_v] * log p_v`` and its token metrics.
 
-    Differentiable with respect to ``train_log_probs`` and ``train_head_log_probs``
-    (full-softmax normalized on input).
+    The score is differentiable with respect to ``train_log_probs`` and ``train_head_log_probs``
+    (full-softmax normalized on input). The token metrics are detached [n] tensors: ``correction``,
+    the centering term ``sum_v c_v * log p_v``; ``rollout_head_mass`` ``q(H)``; ``train_head_mass``
+    ``p(H)``; ``kl``, generalized ``KL(q_hat || p)``; ``is_weight``, the sampled IS weight ``w_y``;
+    and ``is_clip_ratio``, ``1`` when ``w_y != p_y / q_y`` (``0`` without IS correction).
     """
-    sampled_is_weights, head_prob_residual = compute_centering_coeffs(
+    sampled_is_weights, head_prob_residual, distribution_metrics = compute_centering_coeffs(
         weight_fn,
         train_head_log_probs=train_head_log_probs,
         rollout_head_log_probs=rollout_head_log_probs,
@@ -238,7 +272,9 @@ def compute_centered_log_probs(
         eps=eps,
     )
     safe_head_log_probs = train_head_log_probs.masked_fill(~head_mask, 0.0)
-    return sampled_is_weights * train_log_probs - (head_prob_residual * safe_head_log_probs).sum(dim=-1)
+    correction = (head_prob_residual * safe_head_log_probs).sum(dim=-1)
+    token_metrics = {"correction": correction.detach(), **distribution_metrics}
+    return sampled_is_weights * train_log_probs - correction, token_metrics
 
 
 def score_centering_loss(
@@ -247,3 +283,26 @@ def score_centering_loss(
 ) -> list[torch.Tensor]:
     """Per-token ``-A * centered_log_probs``, one tensor per sequence."""
     return [-adv * clp for adv, clp in zip(advantages, centered_log_probs, strict=True)]
+
+
+def score_centering_metrics(
+    token_metrics: dict[str, list[torch.Tensor]],
+    loss_masks: list[torch.Tensor],
+    is_correction_enabled: bool,
+) -> dict[str, float]:
+    """Loss-mask-weighted sums of the per-token metrics, as ``train/sc_*`` metrics.
+
+    The caller's metric collector divides each sum by ``num_tokens``. ``sc_is_weight`` and
+    ``sc_is_clip_ratio`` are reported only with is_correction, since the weights are all 1 and
+    never clipped otherwise.
+    """
+    names = [
+        name for name in token_metrics
+        if is_correction_enabled or name not in _IS_ONLY_METRICS
+    ]
+    if not names:
+        return {}
+    mask = torch.cat(loss_masks).float()
+    stacked = torch.stack([torch.cat(token_metrics[name]).float() for name in names], dim=0)
+    sums = torch.where(mask != 0, stacked * mask, 0.0).sum(dim=-1).tolist()
+    return {f"train/sc_{name}": total for name, total in zip(names, sums, strict=True)}

@@ -223,7 +223,15 @@ class TestLossFunction:
         def fake_compute_vocab_parallel_centered_log_probs(config, batch, logits, packed_targets):
             seen["centering_logits"] = logits
             seen["centering_targets"] = packed_targets
-            return [torch.tensor([0.0, 1.0])]
+            token_metrics = {
+                "correction": [torch.tensor([0.1, 0.3])],
+                "rollout_head_mass": [torch.tensor([0.9, 0.7])],
+                "train_head_mass": [torch.tensor([0.8, 0.6])],
+                "kl": [torch.tensor([0.02, 0.05])],
+                "is_weight": [torch.tensor([1.0, 0.0])],
+                "is_clip_ratio": [torch.tensor([0.0, 1.0])],
+            }
+            return [torch.tensor([0.0, 1.0])], token_metrics
 
         monkeypatch.setattr(
             _loss_mod, "prepare_packed_targets", lambda tokens_list, **kwargs: torch.cat(tokens_list)
@@ -245,6 +253,7 @@ class TestLossFunction:
                     "entropy_coef": 0.0,
                     "opsm": {"enable": False},
                     "ref_kl": {"enable": False},
+                    "is_correction": {"enable": True},
                     "score_centering": {"enable": True},
                 },
                 "opd": {"enable": False},
@@ -268,6 +277,13 @@ class TestLossFunction:
         # -1.0 * 0.0 + 3.0 * 1.0; the REINFORCE loss above is replaced.
         assert loss.item() == pytest.approx(3.0)
         assert metrics["train/pg_loss"] == pytest.approx(3.0)
+        # Loss-mask-weighted sums; _collect_loss_metrics divides them by num_tokens.
+        assert metrics["train/sc_correction"] == pytest.approx(0.4)
+        assert metrics["train/sc_rollout_head_mass"] == pytest.approx(1.6)
+        assert metrics["train/sc_train_head_mass"] == pytest.approx(1.4)
+        assert metrics["train/sc_kl"] == pytest.approx(0.07)
+        assert metrics["train/sc_is_weight"] == pytest.approx(1.0)
+        assert metrics["train/sc_is_clip_ratio"] == pytest.approx(1.0)
         # compute_log_probs mutates its logits, so it gets a clone and the centering term the original.
         assert seen["centering_logits"] is output_tensor
         assert seen["log_probs_logits"] is not output_tensor

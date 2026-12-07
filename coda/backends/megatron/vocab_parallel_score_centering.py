@@ -18,6 +18,7 @@ from megatron.core import parallel_state as mpu
 from omegaconf import DictConfig
 
 from coda.algorithms.score_centering import (
+    _IS_ONLY_METRICS,
     compute_centered_log_probs,
     is_weight_fn,
 )
@@ -111,10 +112,12 @@ def compute_vocab_parallel_centered_log_probs(
     batch: RolloutBatch,
     output_tensor: torch.Tensor,
     packed_targets: torch.Tensor,
-) -> list[torch.Tensor]:
+) -> tuple[list[torch.Tensor], dict[str, list[torch.Tensor]]]:
     """Centered per-token scores ``sg[w_y] * log p_y - correction`` of a micro-batch.
 
     Returns one response-space tensor per sequence; the policy loss is ``-A * centered_log_probs``.
+    Also returns the detached token metrics of :func:`compute_centered_log_probs` (omitting IS-only
+    metrics when ``is_correction`` is disabled), each a list of response-space tensors keyed by name.
     IS weights and tail scaling are computed from ``output_tensor``, the current trainer logits.
     Does not modify ``output_tensor``.
     """
@@ -147,7 +150,7 @@ def compute_vocab_parallel_centered_log_probs(
     packed_train_head_log_probs = packed_train_all_log_probs[:, 1:]
 
     # 3. IS weights and centered score on CP-local rows, then gather and slice back to response space.
-    packed_centered_log_probs = compute_centered_log_probs(
+    packed_centered_log_probs, packed_token_metrics = compute_centered_log_probs(
         is_weight_fn(algo.is_correction),
         train_head_log_probs=packed_train_head_log_probs,
         rollout_head_log_probs=packed_rollout_head_log_probs,
@@ -155,6 +158,20 @@ def compute_vocab_parallel_centered_log_probs(
         rollout_log_probs=packed_rollout_log_probs,
         head_mask=packed_rollout_head_ids >= 0,
     )
-    return gather_and_slice_response(
-        [packed_centered_log_probs], total_lengths, response_lengths, cp_partition_mode
+    metric_names = [
+        name for name in packed_token_metrics
+        if algo.is_correction.enable or name not in _IS_ONLY_METRICS
+    ]
+    # One CP gather for the centered score (column 0, carrying autograd on this CP rank)
+    # and all reported token metrics (remaining columns, detached).
+    stacked = torch.stack(
+        [packed_centered_log_probs, *(packed_token_metrics[name] for name in metric_names)],
+        dim=-1,
     )
+    per_seq = gather_and_slice_response([stacked], total_lengths, response_lengths, cp_partition_mode)
+    centered_log_probs = [seq[:, 0] for seq in per_seq]
+    token_metrics = {
+        name: [seq[:, i].detach() for seq in per_seq]
+        for i, name in enumerate(metric_names, start=1)
+    }
+    return centered_log_probs, token_metrics

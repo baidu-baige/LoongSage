@@ -18,7 +18,7 @@ from megatron.core import parallel_state as mpu
 from omegaconf import DictConfig
 
 from coda.algorithms.policy_loss import compute_policy_loss
-from coda.algorithms.score_centering import score_centering_loss
+from coda.algorithms.score_centering import score_centering_loss, score_centering_metrics
 from coda.algorithms.kl_policy import compute_approx_kl
 from coda.backends.megatron.kl_ctx import KLCtx
 from coda.backends.megatron.logits_utils import compute_entropy, compute_log_probs
@@ -185,10 +185,15 @@ def loss_function(
         # Its IS weights cover the sampled token, the head and the tail and come from the current logits,
         # so no precomputed is_weights reach this branch.
         if score_centering_enabled:
-            centered_log_probs = compute_vocab_parallel_centered_log_probs(
+            centered_log_probs, centering_token_metrics = compute_vocab_parallel_centered_log_probs(
                 config, batch, output_tensor, packed_targets
             )
             per_token_loss = score_centering_loss(batch["advantages"], centered_log_probs)
+            reported_metrics.update(
+                score_centering_metrics(
+                    centering_token_metrics, loss_masks, config.algorithm.is_correction.enable
+                )
+            )
 
         pg_loss = _aggregate_loss(per_token_loss, loss_masks, loss_agg_mode)
         rl_loss = pg_loss

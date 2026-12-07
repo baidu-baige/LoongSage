@@ -15,6 +15,7 @@ from omegaconf import OmegaConf
 pytest.importorskip("megatron", reason="Megatron-Core is not installed")
 
 from coda.algorithms.score_centering import (  # noqa: E402
+    _IS_ONLY_METRICS,
     compute_centered_log_probs,
     is_weight_fn,
 )
@@ -24,39 +25,72 @@ from coda.backends.megatron import vocab_parallel_score_centering as vpsc  # noq
 VOCAB = 16
 
 
-class _FakeTP:
-    """Thread-per-rank tensor parallelism: ``all_reduce`` meets the other ranks at a barrier."""
+class _FakeParallel:
+    """Thread-per-(tp_rank, cp_rank) grid: ``all_reduce`` meets TP peers and ``all_gather`` meets CP peers."""
 
-    def __init__(self, size: int):
-        self.size = size
-        self._rank = threading.local()
-        self._barrier = threading.Barrier(size)
-        self._slots: dict[int, torch.Tensor] = {}
+    def __init__(self, tp_size: int, cp_size: int = 1, default_cp_rank: int = 0):
+        self.tp_size = tp_size
+        self.cp_size = cp_size
+        self._default_cp_rank = default_cp_rank
+        self._tp_rank = threading.local()
+        self._cp_rank = threading.local()
+        self._tp_barriers = [threading.Barrier(tp_size) for _ in range(cp_size)]
+        self._cp_barriers = [threading.Barrier(cp_size) for _ in range(tp_size)]
+        self._tp_slots: list[dict[int, torch.Tensor]] = [{} for _ in range(cp_size)]
+        self._cp_slots: list[dict[int, torch.Tensor]] = [{} for _ in range(tp_size)]
 
-    def rank(self) -> int:
-        return getattr(self._rank, "value", 0)
+    def tp_rank(self) -> int:
+        return getattr(self._tp_rank, "value", 0)
+
+    def cp_rank(self) -> int:
+        return getattr(self._cp_rank, "value", self._default_cp_rank)
 
     def all_reduce(self, tensor, op=torch.distributed.ReduceOp.SUM, group=None):
-        self._slots[self.rank()] = tensor.clone()
-        self._barrier.wait()  # every rank has deposited
-        stacked = torch.stack([self._slots[rank] for rank in range(self.size)])
-        self._barrier.wait()  # every rank has read
+        cp_r, tp_r = self.cp_rank(), self.tp_rank()
+        self._tp_slots[cp_r][tp_r] = tensor.clone()
+        self._tp_barriers[cp_r].wait()
+        stacked = torch.stack([self._tp_slots[cp_r][r] for r in range(self.tp_size)])
+        self._tp_barriers[cp_r].wait()
         tensor.copy_(stacked.max(dim=0).values if op == torch.distributed.ReduceOp.MAX else stacked.sum(dim=0))
 
+    def all_gather(self, tensor_list, tensor, group=None):
+        tp_r, cp_r = self.tp_rank(), self.cp_rank()
+        self._cp_slots[tp_r][cp_r] = tensor.clone()
+        self._cp_barriers[tp_r].wait()
+        for r in range(self.cp_size):
+            tensor_list[r].copy_(self._cp_slots[tp_r][r])
+        self._cp_barriers[tp_r].wait()
+
     def run(self, fn):
-        """``fn(rank)`` on every rank; results in rank order."""
-        results: dict[int, object] = {}
+        """``fn(tp_rank)`` on every TP rank (with ``cp_size == 1``); results in TP rank order."""
+        assert self.cp_size == 1
+        return [self.run_grid(lambda tp_r, _cp_r: fn(tp_r))[(tp_r, 0)] for tp_r in range(self.tp_size)]
 
-        def target(rank: int):
-            self._rank.value = rank
-            results[rank] = fn(rank)
+    def run_grid(self, fn):
+        """``fn(tp_rank, cp_rank)`` on every (TP, CP) rank concurrently; results keyed by ``(tp_rank, cp_rank)``."""
+        results: dict[tuple[int, int], object] = {}
+        errors: list[BaseException] = []
 
-        threads = [threading.Thread(target=target, args=(rank,)) for rank in range(self.size)]
+        def target(tp_r: int, cp_r: int):
+            self._tp_rank.value = tp_r
+            self._cp_rank.value = cp_r
+            try:
+                results[(tp_r, cp_r)] = fn(tp_r, cp_r)
+            except BaseException as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=target, args=(tp_r, cp_r))
+            for tp_r in range(self.tp_size)
+            for cp_r in range(self.cp_size)
+        ]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join()
-        return [results[rank] for rank in range(self.size)]
+        if errors:
+            raise errors[0]
+        return results
 
 
 @pytest.fixture
@@ -67,14 +101,15 @@ def parallel(monkeypatch):
     monkeypatch.setattr(cp_utils, "mpu", mpu)
     monkeypatch.setattr(logits_utils, "mpu", mpu)
 
-    def setup(tp_size: int = 1, cp_rank: int = 0, cp_size: int = 1) -> _FakeTP:
-        tp = _FakeTP(tp_size)
-        mpu.get_tensor_model_parallel_rank.side_effect = tp.rank
+    def setup(tp_size: int = 1, cp_rank: int = 0, cp_size: int = 1) -> _FakeParallel:
+        grid = _FakeParallel(tp_size=tp_size, cp_size=cp_size, default_cp_rank=cp_rank)
+        mpu.get_tensor_model_parallel_rank.side_effect = grid.tp_rank
         mpu.get_tensor_model_parallel_world_size.return_value = tp_size
-        mpu.get_context_parallel_rank.return_value = cp_rank
+        mpu.get_context_parallel_rank.side_effect = grid.cp_rank
         mpu.get_context_parallel_world_size.return_value = cp_size
-        monkeypatch.setattr(logits_utils.dist, "all_reduce", tp.all_reduce)
-        return tp
+        monkeypatch.setattr(logits_utils.dist, "all_reduce", grid.all_reduce)
+        monkeypatch.setattr(cp_utils.dist, "all_gather", grid.all_gather)
+        return grid
 
     setup()
     return setup
@@ -150,10 +185,10 @@ def test_pack_response_to_cp_follows_the_target_layout(parallel, cp_partition_mo
     assert covered == sum(response_lengths)
 
 
-def _config(is_correction: bool, temperature: float = 1.0):
+def _config(is_correction: bool, temperature: float = 1.0, cp_partition_mode: str = "zigzag"):
     return OmegaConf.create({
         "trainer": {"temperature": temperature},
-        "megatron": {"model": {"cp_partition_mode": "zigzag"}},
+        "megatron": {"model": {"cp_partition_mode": cp_partition_mode}},
         "data_sources": [{"completion_params": {}}, {"completion_params": {}}],
         "algorithm": {
             "score_centering": {"enable": True, "topk": 4},
@@ -189,29 +224,22 @@ def _batch(seed: int = 0):
     }
 
 
-def _response_logits(logits: torch.Tensor, batch: dict) -> torch.Tensor:
-    """Rows of the packed [T, vocab] logits that predict the response tokens, concatenated."""
-    rows, offset = [], 0
-    for total_len, response_len in zip(batch["total_lengths"], batch["response_lengths"]):
-        rows.append(logits[offset + total_len - response_len - 1 : offset + total_len - 1])
-        offset += total_len
-    return torch.cat(rows)
-
-
 @pytest.mark.parametrize("tp_size", [1, 2])
+@pytest.mark.parametrize(
+    ("cp_size", "cp_partition_mode"),
+    [(1, "zigzag"), (2, "zigzag"), (2, "contiguous")],
+    ids=["cp1", "cp2-zigzag", "cp2-contiguous"],
+)
 @pytest.mark.parametrize("is_correction", [False, True])
 @pytest.mark.parametrize("temperature", [1.0, 0.7])
 def test_compute_vocab_parallel_centered_log_probs_matches_dense_oracle(
-    parallel, tp_size, is_correction, temperature
+    parallel, tp_size, cp_size, cp_partition_mode, is_correction, temperature
 ):
-    """End to end on one micro-batch: centered log-probs and its gradient on every TP rank."""
-    tp = parallel(tp_size=tp_size)
-    config, batch = _config(is_correction, temperature), _batch()
-    packed_len = sum(batch["total_lengths"]) + 3  # logits also cover the packed tail pad
-    output = torch.randn(1, packed_len, VOCAB, generator=torch.Generator().manual_seed(6))
-    packed_targets = cp_utils._pad_seq_dim(
-        cp_utils.prepare_packed_targets(batch["tokens"], pad_multiplier=0), 3, 0
-    )
+    """End to end on one micro-batch: centered log-probs, token metrics, and gradients on every (TP, CP) rank."""
+    grid = parallel(tp_size=tp_size, cp_size=cp_size)
+    config, batch = _config(is_correction, temperature, cp_partition_mode), _batch()
+    generator = torch.Generator().manual_seed(6)
+    seq_logits = [torch.randn(total_len, VOCAB, generator=generator) for total_len in batch["total_lengths"]]
 
     sampled_tokens = torch.cat([t[-r:] for t, r in zip(batch["tokens"], batch["response_lengths"])])
     rollout_head_ids = torch.cat([torch.from_numpy(ids[:, :4]) for ids in batch["rollout_topk_ids"]]).long()
@@ -219,9 +247,13 @@ def test_compute_vocab_parallel_centered_log_probs_matches_dense_oracle(
     rollout_log_probs = torch.cat(batch["rollout_log_probs"])
     assert (rollout_head_ids[1] == -1).all() and (rollout_head_ids[6] == -1).all()
 
-    dense_output = output.clone().requires_grad_()
-    train_all_log_probs = _response_logits(dense_output[0] / temperature, batch).log_softmax(-1)
-    dense = compute_centered_log_probs(
+    dense_seq_logits = [seq.clone().requires_grad_() for seq in seq_logits]
+    dense_response_logits = torch.cat([
+        seq[total_len - resp_len - 1 : total_len - 1]
+        for seq, total_len, resp_len in zip(dense_seq_logits, batch["total_lengths"], batch["response_lengths"])
+    ])
+    train_all_log_probs = (dense_response_logits / temperature).log_softmax(-1)
+    dense, dense_token_metrics = compute_centered_log_probs(
         is_weight_fn(config.algorithm.is_correction),
         train_head_log_probs=_dense_head_logp(train_all_log_probs, rollout_head_ids),
         rollout_head_log_probs=rollout_head_log_probs,
@@ -229,23 +261,44 @@ def test_compute_vocab_parallel_centered_log_probs_matches_dense_oracle(
         rollout_log_probs=rollout_log_probs,
         head_mask=rollout_head_ids >= 0,
     )
-    (dense_grad,) = torch.autograd.grad(dense.sum(), dense_output)
+    dense_grads = list(torch.autograd.grad(dense.sum(), dense_seq_logits))
 
+    expected_metric_names = {
+        name for name in dense_token_metrics if is_correction or name not in _IS_ONLY_METRICS
+    }
     shard_size = VOCAB // tp_size
+    tail_pad = 3 if cp_size == 1 else 0  # exercise packed tail pad on logits/targets
 
-    def on_rank(rank: int):
-        shard = output[..., rank * shard_size : (rank + 1) * shard_size].clone().requires_grad_()
+    def on_rank(tp_rank: int, cp_rank: int):
+        packed_logits, _ = cp_utils.slice_cp_packed(
+            seq_logits, cp_partition_mode, pad_value=0.0, pad_multiplier=0
+        )
+        packed_targets = cp_utils.prepare_packed_targets(
+            batch["tokens"], cp_partition_mode=cp_partition_mode, pad_multiplier=0
+        )
+        expected_packed_grad, _ = cp_utils.slice_cp_packed(
+            dense_grads, cp_partition_mode, pad_value=0.0, pad_multiplier=0
+        )
+        if tail_pad:
+            packed_logits = cp_utils._pad_seq_dim(packed_logits, tail_pad, 0.0)
+            packed_targets = cp_utils._pad_seq_dim(packed_targets, tail_pad, 0)
+            expected_packed_grad = cp_utils._pad_seq_dim(expected_packed_grad, tail_pad, 0.0)
+
+        vocab_slice = slice(tp_rank * shard_size, (tp_rank + 1) * shard_size)
+        shard = packed_logits[:, vocab_slice].unsqueeze(0).clone().requires_grad_()
         before = shard.detach().clone()
-        centered_log_probs = vpsc.compute_vocab_parallel_centered_log_probs(
+        centered_log_probs, token_metrics = vpsc.compute_vocab_parallel_centered_log_probs(
             config, batch, shard, packed_targets
         )
         (grad,) = torch.autograd.grad(torch.cat(centered_log_probs).sum(), shard)
         assert torch.equal(shard.detach(), before)  # logits are not modified
         assert [len(row) for row in centered_log_probs] == batch["response_lengths"]
-        return torch.cat(centered_log_probs).detach(), grad
+        assert set(token_metrics) == expected_metric_names
+        for name, rows in token_metrics.items():
+            assert [len(row) for row in rows] == batch["response_lengths"], name
+            assert not any(row.requires_grad for row in rows), name
+            assert torch.allclose(torch.cat(rows), dense_token_metrics[name], atol=1e-5), name
+        assert torch.allclose(torch.cat(centered_log_probs).detach(), dense.detach(), atol=1e-5)
+        assert torch.allclose(grad[0], expected_packed_grad[:, vocab_slice], atol=1e-5)
 
-    results = tp.run(on_rank)
-    for centered_log_probs, _ in results:
-        assert torch.allclose(centered_log_probs, dense.detach(), atol=1e-5)
-    full_grad = torch.cat([grad for _, grad in results], dim=-1)
-    assert torch.allclose(full_grad, dense_grad, atol=1e-5)
+    grid.run_grid(on_rank)

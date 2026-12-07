@@ -7,10 +7,12 @@ import torch
 from omegaconf import OmegaConf
 
 from coda.algorithms.score_centering import (
+    MASS_FLOOR,
     compute_centered_log_probs,
     compute_centering_coeffs,
     is_weight_fn,
     score_centering_loss,
+    score_centering_metrics,
     validate_rollout_config,
     validate_sampling_params,
     validate_train_config,
@@ -234,7 +236,7 @@ def weights_and_residual(is_cfg, logits: torch.Tensor, terms):
     """``compute_centering_coeffs`` of VOCAB copies of one position, from its dense [vocab] logits."""
     head_ids, rollout_head_log_probs, rollout_log_probs = terms
     train_logp = logits.detach().log_softmax(dim=-1)
-    return compute_centering_coeffs(
+    sampled_is_weights, head_prob_residual, _ = compute_centering_coeffs(
         is_weight_fn(is_cfg),
         train_head_log_probs=train_logp[head_ids.clamp_min(0)],
         rollout_head_log_probs=rollout_head_log_probs,
@@ -242,6 +244,7 @@ def weights_and_residual(is_cfg, logits: torch.Tensor, terms):
         rollout_log_probs=rollout_log_probs,
         head_mask=head_ids >= 0,
     )
+    return sampled_is_weights, head_prob_residual
 
 
 def centered_objective(is_cfg, logits: torch.Tensor, sampled_tokens: torch.Tensor, terms):
@@ -251,7 +254,7 @@ def centered_objective(is_cfg, logits: torch.Tensor, sampled_tokens: torch.Tenso
     train_head_log_probs = train_all_log_probs.gather(-1, head_ids.clamp_min(0))
     train_log_probs = train_all_log_probs.gather(-1, sampled_tokens.unsqueeze(-1)).squeeze(-1)
     head_mask = head_ids >= 0
-    objective = compute_centered_log_probs(
+    objective, token_metrics = compute_centered_log_probs(
         is_weight_fn(is_cfg),
         train_head_log_probs=train_head_log_probs,
         rollout_head_log_probs=rollout_head_log_probs,
@@ -259,15 +262,7 @@ def centered_objective(is_cfg, logits: torch.Tensor, sampled_tokens: torch.Tenso
         rollout_log_probs=rollout_log_probs,
         head_mask=head_mask,
     )
-    sampled_is_weights, _ = compute_centering_coeffs(
-        is_weight_fn(is_cfg),
-        train_head_log_probs=train_head_log_probs.detach(),
-        rollout_head_log_probs=rollout_head_log_probs,
-        train_log_probs=train_log_probs.detach(),
-        rollout_log_probs=rollout_log_probs,
-        head_mask=head_mask,
-    )
-    return objective, sampled_is_weights
+    return objective, token_metrics["is_weight"]
 
 
 def tail_matched(head_ids: torch.Tensor, head_probs: torch.Tensor, reference: torch.Tensor) -> torch.Tensor:
@@ -377,7 +372,7 @@ def test_masked_out_nonfinite_head_log_probs_preserve_finite_gradients():
     )
     rollout_head_log_probs = torch.tensor([[-1.0, -2.0, float("-inf")], [float("nan"), float("nan"), float("nan")]])
     head_mask = torch.tensor([[True, True, False], [False, False, False]])
-    centered = compute_centered_log_probs(
+    centered, token_metrics = compute_centered_log_probs(
         is_weight_fn(IS_OFF),
         train_head_log_probs=train_head_log_probs,
         rollout_head_log_probs=rollout_head_log_probs,
@@ -386,6 +381,7 @@ def test_masked_out_nonfinite_head_log_probs_preserve_finite_gradients():
         head_mask=head_mask,
     )
     assert torch.isfinite(centered).all()
+    assert all(torch.isfinite(value).all() for value in token_metrics.values())
     (grad,) = torch.autograd.grad(centered.sum(), logits)
     assert torch.isfinite(grad).all()
 
@@ -400,3 +396,145 @@ def test_score_centering_loss_multiplies_negative_advantage():
     assert torch.allclose(loss, torch.tensor([0.7, -0.7]))
     (grad,) = torch.autograd.grad(loss.sum(), centered_logp)
     assert torch.allclose(grad, -advantages)
+
+
+@pytest.mark.parametrize("is_cfg", [IS_OFF, is_correction("clip", 0.8, 1.2)], ids=["sc", "tis"])
+def test_token_metrics_when_trainer_matches_sampler(position, is_cfg):
+    """p = q: no centering term, equal head masses, zero KL, IS weight 1, and zero clip ratio."""
+    logits, p, head_ids, _ = position
+    train_logp = logits.log_softmax(-1)
+    _, token_metrics = compute_centered_log_probs(
+        is_weight_fn(is_cfg),
+        train_head_log_probs=train_logp[head_ids].unsqueeze(0),
+        rollout_head_log_probs=p[head_ids].log().unsqueeze(0),
+        train_log_probs=train_logp[head_ids[:1]],
+        rollout_log_probs=p[head_ids[:1]].log(),
+        head_mask=torch.ones(1, len(head_ids), dtype=torch.bool),
+    )
+    assert "tail_ratio" not in token_metrics
+    assert torch.allclose(token_metrics["correction"], torch.zeros(1, dtype=torch.float64), atol=1e-12)
+    assert torch.allclose(token_metrics["rollout_head_mass"], p[head_ids].sum().unsqueeze(0))
+    assert torch.allclose(token_metrics["train_head_mass"], p[head_ids].sum().unsqueeze(0))
+    assert torch.allclose(token_metrics["kl"], torch.zeros(1, dtype=torch.float64), atol=1e-12)
+    assert torch.allclose(token_metrics["is_weight"], torch.ones(1, dtype=torch.float64))
+    assert torch.allclose(token_metrics["is_clip_ratio"], torch.zeros(1, dtype=torch.float64))
+    assert not any(value.requires_grad for value in token_metrics.values())
+
+
+@pytest.mark.parametrize(
+    ("is_cfg", "expected_clip"),
+    [
+        (IS_OFF, [0.0, 0.0]),
+        (is_correction("clip", 0.4, 1.2), [0.0, 1.0]),
+        (is_correction("mask", 0.4, 1.2), [0.0, 1.0]),
+    ],
+    ids=["sc", "tis", "mis"],
+)
+def test_token_metrics_match_their_definitions(position, is_cfg, expected_clip):
+    """Off p = q: correction is sum_v c_v * log p_v, kl is KL(q_hat || p), w_y = f(p_y / q_y), clip flags OOB."""
+    logits, p, head_ids, q = position
+    train_logp = logits.detach().log_softmax(-1)
+    sampled = head_ids[:2]
+    sampled_is_weights, head_prob_residual = weights_and_residual(is_cfg, logits, every_token_sampled(q, head_ids))
+    _, token_metrics = compute_centered_log_probs(
+        is_weight_fn(is_cfg),
+        train_head_log_probs=train_logp[head_ids].expand(2, -1),
+        rollout_head_log_probs=q[head_ids].log().expand(2, -1),
+        train_log_probs=train_logp[sampled],
+        rollout_log_probs=q[sampled].log(),
+        head_mask=torch.ones(2, len(head_ids), dtype=torch.bool),
+    )
+    expected_correction = (head_prob_residual[0] * train_logp[head_ids]).sum()
+    assert torch.allclose(token_metrics["correction"], expected_correction.expand(2))
+    assert torch.allclose(token_metrics["rollout_head_mass"], q[head_ids].sum().expand(2))
+    assert torch.allclose(token_metrics["train_head_mass"], p[head_ids].sum().expand(2))
+    # q's tail follows p, so q_hat = q and kl is the exact full-vocab KL(q || p).
+    assert torch.allclose(token_metrics["kl"], (q * (q.log() - p.log())).sum().expand(2))
+    assert (token_metrics["kl"] > 0).all()
+    # p / q is about 0.45 and 0.04 on the first two head tokens: inside [0.4, 1.2] and OOB.
+    assert torch.allclose(token_metrics["is_weight"], sampled_is_weights[head_ids[:2]])
+    assert torch.allclose(token_metrics["is_clip_ratio"], torch.tensor(expected_clip, dtype=torch.float64))
+
+
+def test_kl_metric_stays_nonnegative_when_tail_hits_floor_in_fp32():
+    """Generalized KL stays >= 0 in fp32 even when 1 - p(H) < MASS_FLOOR, and propagates active NaNs."""
+    # Row 0: 1 - p(H) < MASS_FLOOR < 1 - q(H) with q_v proportional to p_v on H (ordinary KL with
+    # floored train_tail_mass would evaluate to -0.88e-6 < 0).
+    # Row 1: p = q with head mass very close to 1 in fp32.
+    # Row 2: both tails < MASS_FLOOR, but q_v != p_v on H (must stay strictly positive).
+    # Row 3: active head slot with log q = -inf (q_v = 0, must stay finite and >= 0).
+    p_rows = torch.tensor(
+        [
+            [0.6 * (1.0 - 1e-8), 0.4 * (1.0 - 1e-8)],
+            [0.7 * (1.0 - 1e-7), 0.3 * (1.0 - 1e-7)],
+            [0.7 * (1.0 - 1e-7), 0.3 * (1.0 - 1e-7)],
+            [0.6, 0.3],
+        ],
+        dtype=torch.float32,
+    )
+    q_rows = torch.tensor(
+        [
+            [0.6 * (1.0 - 1.5 * MASS_FLOOR), 0.4 * (1.0 - 1.5 * MASS_FLOOR)],
+            [0.7 * (1.0 - 1e-7), 0.3 * (1.0 - 1e-7)],
+            [0.5 * (1.0 - 1e-7), 0.5 * (1.0 - 1e-7)],
+            [0.6, 0.0],
+        ],
+        dtype=torch.float32,
+    )
+    train_head_logp = p_rows.log()
+    rollout_head_logp = q_rows.log()  # q_rows[3, 1] == 0 -> -inf
+    _, token_metrics = compute_centered_log_probs(
+        is_weight_fn(IS_OFF),
+        train_head_log_probs=train_head_logp,
+        rollout_head_log_probs=rollout_head_logp,
+        train_log_probs=train_head_logp[:, 0],
+        rollout_log_probs=rollout_head_logp[:, 0],
+        head_mask=torch.ones_like(p_rows, dtype=torch.bool),
+    )
+    kl = token_metrics["kl"]
+    assert torch.isfinite(kl).all()
+    assert (kl >= 0.0).all()
+    assert kl[0] > 0.0
+    assert kl[1] == 0.0
+    assert kl[2] > 0.0
+    assert kl[3] > 0.0
+
+    # A corrupted NaN on an active head_mask=True slot must propagate rather than silently become 0.
+    bad_rollout = rollout_head_logp[:1].clone()
+    bad_rollout[0, 1] = float("nan")
+    _, bad_metrics = compute_centered_log_probs(
+        is_weight_fn(IS_OFF),
+        train_head_log_probs=train_head_logp[:1],
+        rollout_head_log_probs=bad_rollout,
+        train_log_probs=train_head_logp[:1, 0],
+        rollout_log_probs=rollout_head_logp[:1, 0],
+        head_mask=torch.ones(1, 2, dtype=torch.bool),
+    )
+    assert torch.isnan(bad_metrics["kl"]).all()
+
+
+@pytest.mark.parametrize("is_correction_enabled", [False, True])
+def test_score_centering_metrics_are_loss_masked_sums(is_correction_enabled):
+    """Each metric sums its token metric over loss-masked tokens; IS metrics only with is_correction."""
+    token_metrics = {
+        "correction": [torch.tensor([0.1, 0.2]), torch.tensor([0.4])],
+        "rollout_head_mass": [torch.tensor([0.9, 0.8]), torch.tensor([0.5])],
+        "train_head_mass": [torch.tensor([0.7, 0.6]), torch.tensor([0.3])],
+        "kl": [torch.tensor([0.01, 0.03]), torch.tensor([0.5])],
+        "is_weight": [torch.tensor([1.0, 0.0]), torch.tensor([0.0])],
+        "is_clip_ratio": [torch.tensor([0.0, 1.0]), torch.tensor([1.0])],
+    }
+    loss_masks = [torch.tensor([1.0, 1.0]), torch.tensor([0.0])]
+
+    metrics = score_centering_metrics(token_metrics, loss_masks, is_correction_enabled)
+
+    expected = {
+        "train/sc_correction": 0.3,
+        "train/sc_rollout_head_mass": 1.7,
+        "train/sc_train_head_mass": 1.3,
+        "train/sc_kl": 0.04,
+    }
+    if is_correction_enabled:
+        expected["train/sc_is_weight"] = 1.0
+        expected["train/sc_is_clip_ratio"] = 1.0
+    assert metrics == pytest.approx(expected)

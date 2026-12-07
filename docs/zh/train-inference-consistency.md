@@ -92,4 +92,14 @@ trainer:
 | `train/is_clip_ratio`、`train/is_nan_ratio` | IS 权重越界与 log-ratio 钳位的 token 占比 | 偏高说明 bounds 过紧或偏差过大 |
 | `rollout/partial_ratio`、`rollout/partial_span_max` | trajectory 跨越权重版本的比例与最大跨度 | 异步 / partial 场景的离策略程度，见[全异步模式](./fully-async-mode.md) |
 
+开启 score centering 时额外上报以下逐 token 均值，由当前训练前向（`p`）与推理端记录的 top-k `H`（`q`）算出，见[训练算法 §1.3](./training-algorithms.md)：
+
+| 指标 | 含义 | 解读 |
+| --- | --- | --- |
+| `train/sc_kl` | 推理分布与当前训练分布之间的 `KL(q̂‖p)`：top-k 上精确计算，尾部按 `ρ·p` 建模 | 开启 score centering 时衡量训推偏差的主指标：恒 ≥ 0，只有两端一致时为 0。与 `train/is_approx_k3_kl` 相比，它对比的是当前 `p` 而不是 `π_old`，用整个 top-k 而不只是被采样 token，且 `trainer.use_rollout_log_probs: true` 时仍会上报 |
+| `train/sc_correction` | 从被采样 token 的 score 中减去的中心化项 `Σ_{v∈H} c_v·log p_v`，带符号 | `p = q` 时为 0。训推偏差应看 `train/sc_kl` |
+| `train/sc_rollout_head_mass`、`train/sc_train_head_mass` | top-k 在 `q` 与 `p` 下的质量 | 明显小于 1 说明修正有较大部分落在尾部模型 `q_v ≈ ρ·p_v` 上，可考虑调大 `topk` |
+| `train/sc_is_weight` | 当前 `p` 下被采样 token 的 IS 权重 `f(p_y / q_y)` 均值；仅开 IS correction 时上报 | 明显偏离 1 说明 IS 对被采样 token 的重新加权幅度大 |
+| `train/sc_is_clip_ratio` | 被采样 token 的当前 IS 比值 `p_y / q_y` 落出 `[lower_bound, upper_bound]` 的占比；仅开 IS correction 时上报 | 偏高说明 bounds 过紧或偏差过大 |
+
 实践上，MoE 模型建议 R3 + IS correction 组合作为基线。
