@@ -110,6 +110,10 @@ class AgentWorker:
     """
 
     def __init__(self, ds_configs: dict[int, Any], max_concurrency: int, run_id: str) -> None:
+        # Registries are per-process: this Ray actor resolves agent, reward and
+        # sandbox names itself, so user extensions have to be loaded here too and
+        # not only in the driver entry point.
+        import coda.custom  # noqa: F401,PLC0415
         self._ds_configs = ds_configs
         self._contexts: dict[int, DataSourceContext] = {}
         self._max_concurrency = int(max_concurrency)
@@ -249,7 +253,11 @@ class AgentWorkerPool:
                 raise
             except ray.exceptions.RayActorError as exc:
                 logger.error("[agent-worker] worker %d died, replacing it: %s", index, exc)
-                self._workers[index] = self._new_worker()
+                # Every attempt in flight on that actor lands here. Replace it once:
+                # without this guard the others each build a replacement that is
+                # dropped right away, paying the actor startup cost for nothing.
+                if self._workers[index] is worker:
+                    self._workers[index] = self._new_worker()
                 return AttemptResult(sandbox_id=request.sandbox_id, error=f"agent worker died: {exc}")
         finally:
             self._inflight[index] -= 1
