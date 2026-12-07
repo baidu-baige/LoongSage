@@ -683,7 +683,7 @@ def _extend_sigterm_grace(seconds: float) -> None:
 @hydra.main(config_path="../../conf", config_name=None, version_base=None)
 def main(config: Optional[DictConfig] = None) -> None:
     """main entry point."""
-    assert len(config) > 0, "config is none, spicify the config file with --config-name=xxx"
+    assert len(config) > 0, "config is none, specify the config file with --config-name=xxx"
     OmegaConf.set_struct(config, False)
     OmegaConf.resolve(config)
     normalize_data_sources(config)
