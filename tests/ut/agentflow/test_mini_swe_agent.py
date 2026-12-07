@@ -64,17 +64,15 @@ def test_timed_out_command_is_reported_to_the_model():
 
 
 def test_outer_timeout_with_partial_output_still_reports_timeout(monkeypatch):
-    """Regression: bytes stdout from TimeoutExpired used to raise TypeError and hide the reason."""
-    import subprocess
-
+    """Regression: an outer timeout used to lose the partial output and its reason."""
     from coda.agentflow.agent.swe.mini_swe_agent import CodaSandboxEnvironment
-    from coda.agentflow.sandbox.docker_sandbox import DockerSandboxClient
+    from coda.agentflow.sandbox import docker_sandbox
+    from coda.agentflow.sandbox.base import CommandResult
 
-    def raise_timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd="exec", timeout=1, output=b"partial\n")
-
-    monkeypatch.setattr(subprocess, "run", raise_timeout)
-    client = DockerSandboxClient.from_config({"command_exec_timeout_seconds": 1})
+    monkeypatch.setattr(
+        docker_sandbox, "run_interruptible", lambda *a, **k: CommandResult("partial\n", "", -9, True)
+    )
+    client = docker_sandbox.DockerSandboxClient.from_config({"command_exec_timeout_seconds": 1})
     env = CodaSandboxEnvironment(lambda command, **kwargs: client.execute("sandbox-1", command, **kwargs))
 
     output = env.execute("sleep 999")
@@ -151,3 +149,117 @@ def test_agent_counters_sum_across_step_trajectories():
     }
     for key, value in reduced.items():
         assert type(value) is (int if key.endswith("_sum") else float)
+# ---------------------------------------------------------------------------
+# Cancellation: a cancelled attempt must stop its agent thread promptly
+# ---------------------------------------------------------------------------
+
+
+def _cancel_event(set_: bool = False):
+    import threading
+
+    event = threading.Event()
+    if set_:
+        event.set()
+    return event
+
+
+def test_env_stops_before_running_a_command_once_cancelled():
+    from coda.agentflow.agent.swe.mini_swe_agent import CodaSandboxEnvironment
+    from coda.agentflow.sandbox import ExecutionCancelled
+
+    executed = []
+    env = CodaSandboxEnvironment(
+        lambda *a, **k: executed.append(a), cancel_event=_cancel_event(set_=True)
+    )
+
+    with pytest.raises(ExecutionCancelled):
+        env.execute("ls")
+
+    assert executed == []
+
+
+def test_env_propagates_a_killed_command_as_execution_cancelled():
+    from coda.agentflow.agent.swe.mini_swe_agent import CodaSandboxEnvironment
+    from coda.agentflow.sandbox import ExecutionCancelled
+
+    def killed(*args, **kwargs):
+        raise ExecutionCancelled("cancelled")
+
+    env = CodaSandboxEnvironment(killed, cancel_event=_cancel_event())
+
+    with pytest.raises(ExecutionCancelled):
+        env.execute("sleep 999")
+
+
+def test_env_forwards_the_cancel_event_to_the_sandbox_client():
+    from coda.agentflow.agent.swe.mini_swe_agent import CodaSandboxEnvironment
+
+    seen = {}
+    env = CodaSandboxEnvironment(
+        lambda command, **kwargs: seen.update(kwargs) or {"stdout": "", "stderr": ""},
+        cancel_event=_cancel_event(),
+    )
+
+    env.execute("ls")
+
+    assert seen["cancel_event"] is env._cancel_event
+
+
+def test_agent_loop_stops_at_its_checkpoint_once_cancelled():
+    from unittest.mock import MagicMock
+
+    from coda.agentflow.agent.swe.mini_swe_agent import FormatErrorLimitedAgent
+    from coda.agentflow.sandbox import ExecutionCancelled
+
+    agent = FormatErrorLimitedAgent(
+        MagicMock(), MagicMock(),
+        system_template="", instance_template="", step_limit=1,
+        cancel_event=_cancel_event(set_=True),
+    )
+
+    with pytest.raises(ExecutionCancelled):
+        agent.run(messages=[])
+
+
+async def test_cancelled_trajectory_waits_for_its_agent_thread(monkeypatch):
+    """Cancel must not return before the thread stops, or a worker stays pinned."""
+    import asyncio
+    import threading
+    import time
+    from unittest.mock import MagicMock
+
+    from coda.agentflow.agent.swe import mini_swe_agent as mod
+
+    started, finished = threading.Event(), threading.Event()
+
+    class BlockingAgent:
+        def __init__(self, *args, cancel_event=None, **kwargs):
+            self.cancel_event = cancel_event
+            self.messages = []
+
+        def run(self, task="", messages=None):
+            started.set()
+            self.cancel_event.wait(30)  # stands in for one in-flight model call
+            time.sleep(0.2)             # make an unawaited thread observably late
+            finished.set()
+            raise mod.ExecutionCancelled()
+
+    monkeypatch.setattr(mod, "FormatErrorLimitedAgent", BlockingAgent)
+    monkeypatch.setattr("minisweagent.models.get_model", lambda config: MagicMock())
+
+    agent = mod.SWEAgent(
+        router_url="http://router",
+        reward_fn=MagicMock(),
+        sandbox_client=MagicMock(),
+        sandbox_id="sandbox-1",
+    )
+    task = asyncio.create_task(agent.run_trajectory({"prompt": "fix it", "metadata": {}}))
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert finished.is_set()
+
