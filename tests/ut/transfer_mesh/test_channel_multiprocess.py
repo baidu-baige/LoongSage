@@ -54,7 +54,7 @@ def _drain_results(result_queue, procs, expected_ranks, timeout=30):
 
 
 def _sender_proc(rank, world_size, gpu_id, gloo_port, tensors_to_send,
-                 buffer_size, result_queue):
+                 buffer_size, result_queue, flush_on_last=False):
     """Sender worker: create channel, send tensors, close."""
     torch.cuda.set_device(gpu_id)
     try:
@@ -66,10 +66,12 @@ def _sender_proc(rank, world_size, gpu_id, gloo_port, tensors_to_send,
             buffer_size_bytes=buffer_size,
             gloo_port=gloo_port,
         )
-        for name, data, dtype, shape in tensors_to_send:
+        for i, (name, data, dtype, shape) in enumerate(tensors_to_send):
             t = torch.tensor(data, dtype=dtype, device=f"cuda:{gpu_id}").reshape(shape)
-            ch.send((name, t))
-        ch.send(None)
+            is_last = i == len(tensors_to_send) - 1
+            ch.send((name, t), flush=(flush_on_last and is_last))
+        if not (flush_on_last and tensors_to_send):
+            ch.send(None)
         ch.close()
         result_queue.put({"rank": rank, "success": True})
     except Exception as e:
@@ -84,6 +86,7 @@ def _receiver_proc(rank, world_size, gpu_id, gloo_port, src_rank,
     torch.cuda.set_device(gpu_id)
     try:
         from coda.transfer_mesh.channel import create_channel, Role
+        from coda.transfer_mesh.protocol import str_to_dtype
         ch = create_channel(
             master_addr="127.0.0.1", addr="127.0.0.1",
             gpu_id=gpu_id, world_size=world_size, rank=rank,
@@ -94,8 +97,13 @@ def _receiver_proc(rank, world_size, gpu_id, gloo_port, src_rank,
         received = []
         if yield_buckets:
             for payload, meta in ch.get_iterator(yield_buckets=True):
+                assert payload.shape == (meta.payload_numel,), (
+                    f"Expected payload shape ({meta.payload_numel},), got {tuple(payload.shape)}"
+                )
                 for spec in meta.tensor_specs:
-                    t = payload[spec.offset:spec.offset + spec.numel()].view(spec.shape).clone()
+                    tensor_dtype = str_to_dtype(spec.dtype)
+                    num_bytes = spec.numel() * tensor_dtype.itemsize
+                    t = payload[spec.offset:spec.offset + num_bytes].view(tensor_dtype).view(spec.shape).clone()
                     received.append({
                         "name": spec.name,
                         "shape": tuple(t.shape),
@@ -120,7 +128,8 @@ def _receiver_proc(rank, world_size, gpu_id, gloo_port, src_rank,
 
 def _run_transfer(tensors_to_send, world_size=2, sender_rank=0, receiver_rank=1,
                   sender_gpu=0, receiver_gpu=0,
-                  buffer_size=64 * 1024 * 1024, yield_buckets=False, timeout=60):
+                  buffer_size=64 * 1024 * 1024, yield_buckets=False, timeout=60,
+                  flush_on_last=False):
     """Run a single sender/receiver transfer and return received tensors."""
     gloo_port = _get_free_port()
     ctx = mp.get_context("spawn")
@@ -129,7 +138,7 @@ def _run_transfer(tensors_to_send, world_size=2, sender_rank=0, receiver_rank=1,
     sender = ctx.Process(
         target=_sender_proc,
         args=(sender_rank, world_size, sender_gpu, gloo_port,
-              tensors_to_send, buffer_size, result_queue),
+              tensors_to_send, buffer_size, result_queue, flush_on_last),
     )
     receiver = ctx.Process(
         target=_receiver_proc,
@@ -189,7 +198,7 @@ class TestBasicIPCTransfer:
         assert len(received[0]["values"]) == 3
 
     def test_mixed_dtypes(self):
-        """Send tensors with different dtypes (triggers bucket flush on dtype change)."""
+        """Send tensors with different dtypes in a single bucket."""
         tensors = [
             ("f32", [1.0, 2.0], torch.float32, (2,)),
             ("bf16", [3.0, 4.0], torch.bfloat16, (2,)),
@@ -201,6 +210,29 @@ class TestBasicIPCTransfer:
         assert received[0]["dtype"] == "torch.float32"
         assert received[1]["dtype"] == "torch.bfloat16"
         assert received[2]["dtype"] == "torch.float16"
+
+    def test_mixed_dtypes_with_unaligned_byte_sizes(self):
+        """1-byte/2-byte odd-length tensors followed by wider dtypes must align cleanly."""
+        tensors = [
+            ("u8", [1, 2, 3], torch.uint8, (3,)),              # 3 bytes
+            ("bf16", [1.5, -2.0, 3.25], torch.bfloat16, (3,)),  # 6 bytes (align 2 -> offset 4)
+            ("f32", [10.0, 20.0], torch.float32, (2,)),        # 8 bytes (align 4 -> offset 12)
+            ("i8", [-7], torch.int8, (1,)),                    # 1 byte  (align 1 -> offset 20)
+            ("f64", [3.14159, 2.71828], torch.float64, (2,)),  # 16 bytes (align 8 -> offset 24)
+            ("fp8", [0.5, 1.0, 1.5], torch.float8_e4m3fn, (3,)),  # 3 bytes (align 1 -> offset 40)
+            ("f32_tail", [42.0], torch.float32, (1,)),         # 4 bytes (align 4 -> offset 44)
+        ]
+        received = _run_transfer(tensors)
+
+        assert [r["name"] for r in received] == [t[0] for t in tensors]
+        assert received[0]["values"] == [1, 2, 3]
+        assert received[1]["values"] == [1.5, -2.0, 3.25]
+        assert received[2]["values"] == [10.0, 20.0]
+        assert received[3]["values"] == [-7]
+        assert received[4]["values"] == [3.14159, 2.71828]
+        assert received[5]["dtype"] == "torch.float8_e4m3fn"
+        assert received[5]["values"] == [0.5, 1.0, 1.5]
+        assert received[6]["values"] == [42.0]
 
     def test_2d_and_3d_shapes(self):
         tensors = [
@@ -419,3 +451,26 @@ class TestMergedEndWithData:
         assert buckets[0]["is_end"] is True, (
             "Expected data and is_end to be merged in a single MetaFrame"
         )
+
+    def test_send_with_flush_true_delivers_last_tensor(self):
+        """send((name, tensor), flush=True) must deliver the tensor and mark is_end=True."""
+        tensors = [
+            ("w1", [1.0, 2.0], torch.float32, (2,)),
+            ("w2", [3.0, 4.0], torch.float32, (2,)),
+            ("w3", [5.0, 6.0], torch.float32, (2,)),
+        ]
+        received = _run_transfer(tensors, flush_on_last=True)
+
+        assert [r["name"] for r in received] == ["w1", "w2", "w3"]
+        assert [r["values"] for r in received] == [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
+
+    def test_send_with_flush_true_after_overflow(self):
+        """When the flush=True tensor overflows the current bucket, both buckets arrive."""
+        tensors = [
+            ("w1", [1.0, 2.0, 3.0], torch.float32, (3,)),  # 12 bytes
+            ("w2", [4.0, 5.0], torch.float32, (2,)),       # 8 bytes -> overflows 16B buffer
+        ]
+        received = _run_transfer(tensors, buffer_size=16, flush_on_last=True)
+
+        assert [r["name"] for r in received] == ["w1", "w2"]
+        assert [r["values"] for r in received] == [[1.0, 2.0, 3.0], [4.0, 5.0]]

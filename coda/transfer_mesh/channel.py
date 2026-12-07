@@ -36,13 +36,23 @@ def _expandable_segments_enabled() -> bool:
 
     There is no torch API to read the current allocator settings back, so the
     launch environment is the only source of truth.  Parsed once at import.
+    PyTorch checks ``PYTORCH_ALLOC_CONF`` first and falls back to the legacy
+    ``PYTORCH_CUDA_ALLOC_CONF`` when the former is unset or empty.
     """
-    conf = os.environ.get("PYTORCH_ALLOC_CONF", "")
+    conf = os.environ.get("PYTORCH_ALLOC_CONF") or os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "")
+    enabled = False
     for entry in conf.split(","):
         key, _, value = entry.partition(":")
         if key.strip() == "expandable_segments":
-            return value.strip().lower() == "true"
-    return False
+            enabled = value.strip().lower() == "true"
+    return enabled
+
+
+def _align_offset(offset: int, alignment: int) -> int:
+    """Round *offset* up to the next multiple of *alignment* bytes."""
+    if alignment <= 1:
+        return offset
+    return ((offset + alignment - 1) // alignment) * alignment
 
 
 _EXPANDABLE_SEGMENTS = _expandable_segments_enabled()
@@ -364,8 +374,8 @@ class TransferMeshChannel:
         storage = UntypedStorage._new_shared_cuda(*ipc_handle)
         dtype = str_to_dtype(cast(str, handle_data["dtype"]))
         size = cast(int, handle_data["size"])
-        tensor = torch.empty(size, dtype=dtype, device=self._local_device)
-        tensor.set_(storage)
+        tensor = torch.empty(0, dtype=dtype, device=self._local_device)
+        tensor.set_(storage, 0, (size,))
 
         return tensor, meta
 
@@ -381,22 +391,28 @@ class TransferMeshChannel:
 
         Args:
             named_tensor: (name, tensor) tuple, or None for end marker
-            flush: Force flush even if under buffer threshold; sets is_end=True
+            flush: Force flush after buffering *named_tensor*; sets is_end=True
         """
         if self.role != Role.SENDER:
             raise RuntimeError("Only senders can call send()")
 
-        if named_tensor is None or flush:
+        if named_tensor is None:
             self._flush_bucket(is_end=True)
             return
 
         name, tensor = named_tensor
 
-        # Convert tensor to bytes for dtype-agnostic buffering
-        tensor_bytes = tensor.numel() * tensor.element_size()
+        # Convert tensor to bytes for dtype-agnostic buffering, aligning each
+        # tensor's start offset to its element size so the receiver's
+        # `payload[offset : offset + num_bytes].view(dtype)` never fails with
+        # an unaligned storage_offset when mixed dtypes share a bucket.
+        align = tensor.element_size()
+        tensor_bytes = tensor.numel() * align
+        aligned_offset = _align_offset(self._buffer_offset, align)
 
-        if self._buffer is None or tensor_bytes > self._buffer.numel() - self._buffer_offset:
+        if self._buffer is None or aligned_offset + tensor_bytes > self._buffer.numel():
             self._flush_bucket()
+            aligned_offset = 0
             alloc_bytes = max(self.buffer_size_bytes, tensor_bytes)
             # Shared with co-located receivers via _share_cuda_(); must come from
             # a classic segment so the handle stays IPC-importable.
@@ -409,16 +425,18 @@ class TransferMeshChannel:
         # already contiguous; otherwise it makes a copy so view(uint8) doesn't
         # raise on strided/non-contiguous input.
         flat_tensor = tensor.flatten().contiguous().view(torch.uint8)
-        self._buffer[self._buffer_offset:self._buffer_offset + tensor_bytes] = flat_tensor
+        self._buffer[aligned_offset:aligned_offset + tensor_bytes] = flat_tensor
         self._pending_specs.append(TensorSpec(
             name=name,
             shape=tuple(tensor.shape),
-            offset=self._buffer_offset,
+            offset=aligned_offset,
             dtype=str(tensor.dtype),
         ))
-        self._buffer_offset += tensor_bytes
+        self._buffer_offset = aligned_offset + tensor_bytes
 
-        if self._buffer_offset >= self.buffer_size_bytes:
+        if flush:
+            self._flush_bucket(is_end=True)
+        elif self._buffer_offset >= self.buffer_size_bytes:
             self._flush_bucket()
 
     def get_iterator(

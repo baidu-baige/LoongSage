@@ -88,9 +88,9 @@ send_channel.send(None, flush=True)
 - `bridge.export_hf_weights` is a **generator** returned by `megatron.bridge.AutoBridge`. Before sending, it reconstructs Megatron's TP/PP shards into standard HuggingFace complete format via operations like all-gather, yielding tensor by tensor and releasing each after use. Sending and aggregation logic is therefore transparent to the training-side parallel strategy.
 - `send()` internally maintains a bucket `self._buffer` (a 1-D flat uint8 buffer storing raw bytes; per-tensor dtype is carried separately in each `TensorSpec.dtype`), with the following behavior:
   - If the remaining bytes cannot hold the next tensor, flush first, then re-allocate a bucket of size `max(buffer_size_bytes, tensor_bytes)`;
-  - Each tensor is D2D-copied into the bucket once via `flat_tensor = tensor.flatten().contiguous().view(torch.uint8)`, and a `TensorSpec(name, shape, offset, dtype)` is appended (`offset` is in bytes); for non-contiguous tensors, `flatten()` first allocates a contiguous copy, incurring one extra D2D copy;
+  - Each tensor's start offset is aligned to `tensor.element_size()` before a single D2D copy into the bucket via `flat_tensor = tensor.flatten().contiguous().view(torch.uint8)`, appending a `TensorSpec(name, shape, offset, dtype)` (`offset` is the aligned byte offset so mixed-dtype buckets never hit an unaligned `view(dtype)` on the receiver); for non-contiguous tensors, `flatten()` first allocates a contiguous copy, incurring one extra D2D copy;
   - When the accumulated bytes ≥ `buffer_size_bytes` (default 1 GiB), `_flush_bucket()` is called to send the whole bucket;
-  - Calling `send(None)` or `send(..., flush=True)` immediately triggers `_flush_bucket(is_end=True)`, which broadcasts the "end-of-stream" marker to receivers and constitutes the normal termination path for the send stream.
+  - Calling `send(None)` immediately triggers `_flush_bucket(is_end=True)`; calling `send((name, tensor), flush=True)` buffers that tensor first and then triggers `_flush_bucket(is_end=True)`, broadcasting the "end-of-stream" marker and terminating the send stream.
 
 **The bucket is allocated independently per sender process** (rather than globally shared), and after sending, `self._buffer = None`; the next `send()` will re-allocate a fresh GPU buffer sized as `max(buffer_size_bytes, tensor_bytes)`, working together with `torch.cuda.ipc_collect()` to reclaim shared memory.
 
@@ -124,8 +124,8 @@ Receiver side `_recv_ipc`:
 
 ```python
 storage = UntypedStorage._new_shared_cuda(*ipc_handle)
-tensor = torch.empty(size, dtype=dtype, device=self._local_device)
-tensor.set_(storage)
+tensor = torch.empty(0, dtype=dtype, device=self._local_device)
+tensor.set_(storage, 0, (size,))
 ```
 
 Before opening the shared memory, if the device field of the handle tuple differs from the receiver's local device index, it is replaced with the receiver's local device index, avoiding the offset caused by single-device visibility of `CUDA_VISIBLE_DEVICES` inside a Ray actor. After binding, what the receiver reads is exactly the sender's bucket in physical GPU memory.

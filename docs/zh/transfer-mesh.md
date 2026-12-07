@@ -88,9 +88,9 @@ send_channel.send(None, flush=True)
 - `bridge.export_hf_weights` 是 `megatron.bridge.AutoBridge` 返回的 **generator**，负责在发送前将 Megatron 的 TP/PP 分片通过 all-gather 等操作还原为标准 HuggingFace 完整格式，逐张量 yield，使用后即释放。发送与聚合逻辑因此对训练侧的并行策略透明。
 - `send()` 内部维护一个桶 `self._buffer`（一维 uint8 扁平缓冲，按字节存储；dtype 由每张量的 `TensorSpec.dtype` 单独携带），行为如下：
   - 若剩余字节不足以放下下一张量，先 flush 再重新分配 `max(buffer_size_bytes, tensor_bytes)` 大小的桶；
-  - 每张量通过 `flat_tensor = tensor.flatten().contiguous().view(torch.uint8)` 一次 D2D 拷贝进入桶，并追加一条 `TensorSpec(name, shape, offset, dtype)`（`offset` 为字节偏移）；非连续张量的 `flatten()` 会先分配一块连续副本，构成一次额外 D2D 拷贝；
+  - 每张量按其 `element_size()` 对齐起始字节偏移，再通过 `flat_tensor = tensor.flatten().contiguous().view(torch.uint8)` 一次 D2D 拷贝进入桶，并追加一条 `TensorSpec(name, shape, offset, dtype)`（`offset` 为对齐后的字节偏移，避免混精度同桶时接收侧 `view(dtype)` 触发未对齐错误）；非连续张量的 `flatten()` 会先分配一块连续副本，构成一次额外 D2D 拷贝；
   - 当累计字节数 ≥ `buffer_size_bytes`（默认 1 GiB）时调用 `_flush_bucket()` 发送整桶；
-  - 调用 `send(None)` 或 `send(..., flush=True)` 会立即触发 `_flush_bucket(is_end=True)`，用于向接收方广播"流结束"标记，并作为发送流的正常终止路径。
+  - 调用 `send(None)` 会立即触发 `_flush_bucket(is_end=True)`；调用 `send((name, tensor), flush=True)` 会先将该张量写入桶，再立即触发 `_flush_bucket(is_end=True)`，用于向接收方广播"流结束"标记并作为发送流的正常终止路径。
 
 **桶是每个发送进程独立分配**（而非全局共享），且发送后 `self._buffer = None`，下一次 `send()` 会按 `max(buffer_size_bytes, tensor_bytes)` 重新分配一块新的 GPU 缓冲，配合 `torch.cuda.ipc_collect()` 回收共享内存。
 
@@ -124,8 +124,8 @@ for recv_rank in receiver_ranks:
 
 ```python
 storage = UntypedStorage._new_shared_cuda(*ipc_handle)
-tensor = torch.empty(size, dtype=dtype, device=self._local_device)
-tensor.set_(storage)
+tensor = torch.empty(0, dtype=dtype, device=self._local_device)
+tensor.set_(storage, 0, (size,))
 ```
 
 打开共享显存前，若 handle tuple 的 device 字段与接收方本地 device index 不一致，则替换为接收方本地 device index，避免 Ray Actor 里 `CUDA_VISIBLE_DEVICES` 单卡可见导致的偏移。绑定完成后，接收方读到的即为发送方桶所在的物理显存。
