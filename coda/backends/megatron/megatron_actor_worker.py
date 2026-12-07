@@ -22,6 +22,7 @@ from coda.utils.checkpoint_utils import resolve_dist_ckpt_dir, get_hf_dir
 from coda.utils.types import RolloutBatch
 from coda.algorithms.advantage import compute_advantages_and_returns
 from coda.algorithms.is_correction import apply_is_correction
+from coda.algorithms.score_centering import validate_train_config as validate_score_centering_train_config
 from coda.algorithms.second_moment_trust_policy_optimization import apply_m2po_masking
 from coda.backends.megatron.data import (
     get_rollout_data,
@@ -75,6 +76,9 @@ class MegatronActorWorker(MegatronTrainWorker):
             )
 
         assert config.algorithm.clip_ratio_c > 1.0, "clip_ratio_c must be greater than 1.0"
+
+        if config.algorithm.score_centering.enable:
+            validate_score_centering_train_config(config)
 
         if config.algorithm.ref_kl.enable:
             if config.algorithm.ref_kl.kl_type not in {"k1", "k2", "k3"}:
@@ -514,7 +518,7 @@ class MegatronActorWorker(MegatronTrainWorker):
         # only last pp stage needs to compute m2po
         if old_log_probs is None:
             return {}
-        
+
         rollout_log_probs = rollout_data.get("rollout_log_probs")
         loss_masks = rollout_data.get("loss_masks")
         raw_loss_masks = rollout_data.get("raw_loss_masks")
@@ -586,9 +590,11 @@ class MegatronActorWorker(MegatronTrainWorker):
         is_metrics["train/is_approx_k3_kl"] = approx_k3_kl
         is_metrics["train/is_logprob_abs_diff"] = logprob_abs_diff
 
-        # Always report metrics; only apply weights/masks to loss when enabled
+        # Always report metrics; only apply weights/masks to loss when enabled. Score centering
+        # applies the IS weights inside its own loss (sampled token, head and tail) and, for
+        # action=mask, zeroes the weight of an out-of-bound token instead of dropping it from the mask.
         result = {"is_metrics": is_metrics}
-        if self.config.algorithm.is_correction.enable:
+        if self.config.algorithm.is_correction.enable and not self.config.algorithm.score_centering.enable:
             result["is_weights"] = is_weights
             result["loss_masks"] = [
                 new_mask * loss_mask

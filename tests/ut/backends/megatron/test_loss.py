@@ -132,7 +132,9 @@ class TestLossFunction:
         policy_loss = [torch.tensor([2.0, 3.0], requires_grad=True)]
         opsm_masks = [torch.tensor([1.0, 0.0])]
 
-        monkeypatch.setattr(_loss_mod, "prepare_packed_seq_params", lambda target_list, **kwargs: (torch.cat(target_list), None))
+        monkeypatch.setattr(
+            _loss_mod, "prepare_packed_targets", lambda tokens_list, **kwargs: torch.cat(tokens_list)
+        )
         monkeypatch.setattr(_loss_mod, "compute_entropy", lambda *args, **kwargs: entropy)
         monkeypatch.setattr(_loss_mod, "compute_log_probs", lambda *args, **kwargs: log_probs)
         monkeypatch.setattr(
@@ -165,6 +167,9 @@ class TestLossFunction:
                         "delta": 0.1,
                     },
                     "ref_kl": {
+                        "enable": False,
+                    },
+                    "score_centering": {
                         "enable": False,
                     },
                 },
@@ -204,6 +209,84 @@ class TestLossFunction:
         assert metrics["train/loss"] == pytest.approx(1.9)
         assert metrics["train/approx_kl"] == pytest.approx(0.25)
         assert metrics["train/opsm_clipfrac"] == pytest.approx(1.0)
+
+    def test_score_centering_uses_centered_logp_with_logits_intact(self, monkeypatch):
+        """per-token loss = -A * centered_logp, with the logits left intact for it."""
+        _mpu_mock.get_context_parallel_world_size.return_value = 1
+        output_tensor = torch.zeros(1)
+        seen = {}
+
+        def fake_compute_log_probs(packed_targets, total_lengths, response_lengths, logits, **kwargs):
+            seen["log_probs_logits"] = logits
+            return [torch.tensor([0.2, 0.4])]
+
+        def fake_compute_vocab_parallel_centered_log_probs(config, batch, logits, packed_targets):
+            seen["centering_logits"] = logits
+            seen["centering_targets"] = packed_targets
+            token_metrics = {
+                "correction": [torch.tensor([0.1, 0.3])],
+                "rollout_head_mass": [torch.tensor([0.9, 0.7])],
+                "train_head_mass": [torch.tensor([0.8, 0.6])],
+                "kl": [torch.tensor([0.02, 0.05])],
+                "is_weight": [torch.tensor([1.0, 0.0])],
+                "is_clip_ratio": [torch.tensor([0.0, 1.0])],
+            }
+            return [torch.tensor([0.0, 1.0])], token_metrics
+
+        monkeypatch.setattr(
+            _loss_mod, "prepare_packed_targets", lambda tokens_list, **kwargs: torch.cat(tokens_list)
+        )
+        monkeypatch.setattr(_loss_mod, "compute_entropy", lambda *args, **kwargs: [torch.zeros(2)])
+        monkeypatch.setattr(_loss_mod, "compute_log_probs", fake_compute_log_probs)
+        monkeypatch.setattr(
+            _loss_mod, "compute_vocab_parallel_centered_log_probs", fake_compute_vocab_parallel_centered_log_probs
+        )
+        monkeypatch.setattr(
+            _loss_mod, "compute_policy_loss", lambda **kwargs: ([torch.tensor([2.0, 3.0], requires_grad=True)], {})
+        )
+
+        config = OmegaConf.create(
+            {
+                "trainer": {"temperature": 1.0, "use_rollout_log_probs": False},
+                "algorithm": {
+                    "loss_agg_mode": "token-mean",
+                    "entropy_coef": 0.0,
+                    "opsm": {"enable": False},
+                    "ref_kl": {"enable": False},
+                    "is_correction": {"enable": True},
+                    "score_centering": {"enable": True},
+                },
+                "opd": {"enable": False},
+                "megatron": {"model": {"cp_partition_mode": "zigzag"}},
+            }
+        )
+        batch = {
+            "tokens": [torch.tensor([10, 11, 12])],
+            "total_lengths": [3],
+            "response_lengths": [2],
+            "loss_masks": [torch.ones(2)],
+            "raw_loss_masks": [torch.ones(2)],
+            "old_log_probs": [torch.zeros(2)],
+            "advantages": [torch.tensor([1.0, -3.0])],
+        }
+
+        loss, _, metrics = _loss_mod.loss_function(
+            config, batch, packed_seq_params=None, gkd_policy=None, output_tensor=output_tensor
+        )
+
+        # -1.0 * 0.0 + 3.0 * 1.0; the REINFORCE loss above is replaced.
+        assert loss.item() == pytest.approx(3.0)
+        assert metrics["train/pg_loss"] == pytest.approx(3.0)
+        # Loss-mask-weighted sums; _collect_loss_metrics divides them by num_tokens.
+        assert metrics["train/sc_correction"] == pytest.approx(0.4)
+        assert metrics["train/sc_rollout_head_mass"] == pytest.approx(1.6)
+        assert metrics["train/sc_train_head_mass"] == pytest.approx(1.4)
+        assert metrics["train/sc_kl"] == pytest.approx(0.07)
+        assert metrics["train/sc_is_weight"] == pytest.approx(1.0)
+        assert metrics["train/sc_is_clip_ratio"] == pytest.approx(1.0)
+        # compute_log_probs mutates its logits, so it gets a clone and the centering term the original.
+        assert seen["centering_logits"] is output_tensor
+        assert seen["log_probs_logits"] is not output_tensor
 
 
 # ═══════════════════════════════════════════════════════════════════════════

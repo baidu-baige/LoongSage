@@ -87,7 +87,8 @@ rollout:
 源头对齐无法完全消除偏差（精度与算子实现的差异仍在），也不覆盖异步 / partial rollout 引入的权重版本差；残余部分由算法层处理，详见[训练算法](./training-algorithms.md)第 1.3 节：
 
 - **IS correction**：按 `π_old / π_rollout` 对逐 token loss 加权，将残余偏差显式折算进梯度，权重越界时裁剪或屏蔽；
-- **M2PO / OPSM**：不加权，而是屏蔽偏差最严重的 token / 序列，防止极端样本主导更新。
+- **M2PO / OPSM**：不加权，而是屏蔽偏差最严重的 token / 序列，防止极端样本主导更新；
+- **Score centering**：从被采样 token 的 score 中减去它在推理分布下的期望，抵消训推失配带来的漂移（[arXiv:2609.20807](https://arxiv.org/abs/2609.20807)）。开启后训练请求带 `top_logprobs_num = algorithm.score_centering.topk`（eval 请求不带），router 把每个响应 token 的推理端 top-k id 与 logprob 存进 trajectory 的 `rollout_topk_ids`（int32）/ `rollout_topk_log_probs`（float32），工具输出等非 LLM 位置填 id `-1`、logprob `0.0`，再按 Segment 切片随 rollout batch 下发到训练端。
 
 另一条路线是 `trainer.use_rollout_log_probs: true`：直接以 `π_rollout` 作为行为策略参与 policy loss，让比率 `π_θ / π_rollout` 隐式吸收训推差，省去 `old_log_probs` 重算；该开关与 IS correction、M2PO 互斥。
 
@@ -100,5 +101,15 @@ rollout:
 | `train/is_approx_k3_kl` | `π_old` 与 `π_rollout` 之间的 k3 KL 估计 | 持续增大说明训推偏差在恶化，应检查 R3 / 精度设置（推理侧跑量化权重时检查是否开启 QAT），或加强算法层修正 |
 | `train/is_clip_ratio`、`train/is_nan_ratio` | IS 权重越界与 log-ratio 钳位的 token 占比 | 偏高说明 bounds 过紧或偏差过大 |
 | `rollout/partial_ratio`、`rollout/partial_span_max` | trajectory 跨越权重版本的比例与最大跨度 | 异步 / partial 场景的离策略程度，见[全异步模式](./fully-async-mode.md) |
+
+开启 score centering 时额外上报以下逐 token 均值，由当前训练前向（`p`）与推理端记录的 top-k `H`（`q`）算出，见[训练算法 §1.3](./training-algorithms.md)：
+
+| 指标 | 含义 | 解读 |
+| --- | --- | --- |
+| `train/sc_kl` | 推理分布与当前训练分布之间的 `KL(q̂‖p)`：top-k 上精确计算，尾部按 `ρ·p` 建模 | 开启 score centering 时衡量训推偏差的主指标：恒 ≥ 0，只有两端一致时为 0。与 `train/is_approx_k3_kl` 相比，它对比的是当前 `p` 而不是 `π_old`，用整个 top-k 而不只是被采样 token，且 `trainer.use_rollout_log_probs: true` 时仍会上报 |
+| `train/sc_correction` | 从被采样 token 的 score 中减去的中心化项 `Σ_{v∈H} c_v·log p_v`，带符号 | `p = q` 时为 0。训推偏差应看 `train/sc_kl` |
+| `train/sc_rollout_head_mass`、`train/sc_train_head_mass` | top-k 在 `q` 与 `p` 下的质量 | 明显小于 1 说明修正有较大部分落在尾部模型 `q_v ≈ ρ·p_v` 上，可考虑调大 `topk` |
+| `train/sc_is_weight` | 当前 `p` 下被采样 token 的 IS 权重 `f(p_y / q_y)` 均值；仅开 IS correction 时上报 | 明显偏离 1 说明 IS 对被采样 token 的重新加权幅度大 |
+| `train/sc_is_clip_ratio` | 被采样 token 的当前 IS 比值 `p_y / q_y` 落出 `[lower_bound, upper_bound]` 的占比；仅开 IS correction 时上报 | 偏高说明 bounds 过紧或偏差过大 |
 
 实践上，MoE 模型建议 R3 + IS correction 组合作为基线。

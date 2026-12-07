@@ -36,6 +36,7 @@ from omegaconf import DictConfig
 from coda.backends.megatron.cp_utils import (
     prepare_packed_mrope_position_ids,
     prepare_packed_seq_params,
+    prepare_packed_targets,
     prepare_routing_replay_data,
     gather_and_slice_response,
 )
@@ -421,13 +422,7 @@ def forward_only(
         packed_tokens, packed_seq_params = prepare_packed_seq_params(
             tokens_list, cp_partition_mode=cp_partition_mode,
         )
-        target_list = [
-            torch.cat([t[1:], t.new_full((1,), 0)])
-            for t in tokens_list
-        ]
-        packed_targets, _ = prepare_packed_seq_params(
-            target_list, cp_partition_mode=cp_partition_mode,
-        )
+        packed_targets = prepare_packed_targets(tokens_list, cp_partition_mode=cp_partition_mode)
         position_ids = _get_position_ids(
             model_chunk, tokens_list, packed_tokens, cp_partition_mode,
             multimodal_rows=batch.get("multimodal_train_inputs"),
@@ -532,6 +527,9 @@ def train_minibatch(
             "old_log_probs",
             "rollout_log_probs",
             "rollout_routed_experts",
+            "rollout_topk_ids",
+            "rollout_topk_log_probs",
+            "ds_indices",
             "ref_log_probs",
             "old_values",
             "returns",
@@ -689,13 +687,7 @@ def forward_teacher(
             **_multimodal_forward_kwargs(batch, data_iter.image_table),
         )
 
-        target_list = [
-            torch.cat([t[1:], t.new_full((1,), 0)])
-            for t in tokens_list
-        ]
-        packed_targets = prepare_packed_seq_params(
-            target_list, cp_partition_mode=cp_partition_mode,
-        )[0]
+        packed_targets = prepare_packed_targets(tokens_list, cp_partition_mode=cp_partition_mode)
 
         # The output_layer pre-hook has already fired during the forward above,
         # so this microbatch's hidden is now at the front of the FIFO.

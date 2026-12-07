@@ -87,7 +87,8 @@ Notes:
 Source alignment cannot fully eliminate the deviation (differences in precision and operator implementation remain), and it does not cover the weight version differences introduced by async / partial rollout; the residual part is handled at the algorithm level, see Section 1.3 of [Training Algorithms](./training-algorithms.md):
 
 - **IS correction**: weights the per-token loss by `π_old / π_rollout`, explicitly folding the residual deviation into the gradient, and clipping or masking when the weight goes out of bounds;
-- **M2PO / OPSM**: instead of weighting, they mask out the tokens / sequences with the worst deviation, preventing extreme samples from dominating the update.
+- **M2PO / OPSM**: instead of weighting, they mask out the tokens / sequences with the worst deviation, preventing extreme samples from dominating the update;
+- **Score centering**: subtracts the expected score under the inference distribution from the sampled token's score, canceling the drift that train-inference mismatch adds ([arXiv:2609.20807](https://arxiv.org/abs/2609.20807)). When enabled, training requests carry `top_logprobs_num = algorithm.score_centering.topk` (eval requests do not), and the router stores each response token's inference-side top-k ids and log-probs in the trajectory's `rollout_topk_ids` (int32) / `rollout_topk_log_probs` (float32); non-LLM positions such as tool outputs get id `-1` and log-prob `0.0`. The rows are sliced per Segment and shipped to the trainer with the rollout batch.
 
 Another route is `trainer.use_rollout_log_probs: true`: use `π_rollout` directly as the behavior policy in the policy loss, letting the ratio `π_θ / π_rollout` implicitly absorb the train-inference difference and saving the recomputation of `old_log_probs`; this switch is mutually exclusive with IS correction and M2PO.
 
@@ -100,5 +101,15 @@ When not in pure-GKD and when the training side has computed `old_log_probs`, th
 | `train/is_approx_k3_kl` | The k3 KL estimate between `π_old` and `π_rollout` | A continuous increase means the train-inference deviation is worsening; check the R3 / precision settings (when the inference side serves quantized weights, check that QAT is on), or strengthen the algorithm-level correction |
 | `train/is_clip_ratio`, `train/is_nan_ratio` | The fraction of tokens where the IS weight goes out of bounds and the log-ratio is clamped | A high value means the bounds are too tight or the deviation is too large |
 | `rollout/partial_ratio`, `rollout/partial_span_max` | The fraction of trajectories spanning weight versions and the maximum span | The degree of off-policyness in async / partial scenarios, see [Fully Async Mode](./fully-async-mode.md) |
+
+With score centering enabled, the following per-token means are also reported. They come from the current training forward (`p`) and the recorded inference top-k `H` (`q`), see [Training Algorithms §1.3](./training-algorithms.md):
+
+| Metric | Meaning | Interpretation |
+| --- | --- | --- |
+| `train/sc_kl` | `KL(q̂‖p)` between the inference distribution and the current training distribution, exact on the top-k and with the tail modeled as `ρ·p` | The main train-inference mismatch signal under score centering: always ≥ 0 and 0 only when the two match. Unlike `train/is_approx_k3_kl`, it compares against the current `p` rather than `π_old`, uses the whole top-k instead of the sampled token, and is reported even with `trainer.use_rollout_log_probs: true` |
+| `train/sc_correction` | The centering term `Σ_{v∈H} c_v·log p_v` subtracted from the sampled token's score, signed | 0 when `p = q`. Read mismatch from `train/sc_kl` |
+| `train/sc_rollout_head_mass`, `train/sc_train_head_mass` | Mass of the top-k under `q` and under `p` | Values well below 1 mean the tail model `q_v ≈ ρ·p_v` carries much of the correction; consider a larger `topk` |
+| `train/sc_is_weight` | Mean IS weight `f(p_y / q_y)` of the sampled token under the current `p`; only with IS correction | Far from 1 means IS correction reweights the sampled tokens strongly |
+| `train/sc_is_clip_ratio` | Fraction of tokens whose sampled IS ratio `p_y / q_y` falls outside `[lower_bound, upper_bound]`; only with IS correction | A high value means the bounds are too tight or the deviation is too large |
 
 In practice, for MoE models the recommended baseline is R3 + IS correction.

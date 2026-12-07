@@ -27,8 +27,60 @@ import torch.distributed as dist
 
 from megatron.core import parallel_state as mpu
 from megatron.core.fusions.fused_cross_entropy import fused_vocab_parallel_cross_entropy
+from megatron.core.tensor_parallel.utils import VocabUtility
 
 from coda.backends.megatron.cp_utils import CPPartitionMode, gather_and_slice_response
+
+
+def prepare_packed_logits(output_tensor: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
+    """Normalize Megatron packed output to ``[packed_seq, vocab / tp]`` logits."""
+    logits = output_tensor.squeeze(0) if output_tensor.dim() == 3 else output_tensor
+    if temperature != 1.0:
+        logits = logits / temperature
+    return logits.contiguous()
+
+
+def vocab_parallel_logsumexp(
+    logits: torch.Tensor,
+    tp_group: dist.ProcessGroup,
+    *,
+    row_chunk: int | None = None,
+    fp32: bool = False,
+) -> torch.Tensor:
+    """Compute ``logsumexp`` over the full TP-sharded vocabulary for each row."""
+    logits_max = logits.max(dim=-1).values
+    if fp32:
+        logits_max = logits_max.float()
+    dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=tp_group)
+
+    normalized = logits.float() if fp32 else logits
+    if row_chunk is None:
+        sum_exp = (normalized - logits_max.unsqueeze(-1)).exp().sum(dim=-1)
+    else:
+        sum_exp = torch.empty_like(logits_max)
+        for start in range(0, logits.size(0), row_chunk):
+            rows = slice(start, start + row_chunk)
+            sum_exp[rows] = (
+                normalized[rows] - logits_max[rows].unsqueeze(-1)
+            ).exp_().sum(dim=-1)
+
+    dist.all_reduce(sum_exp, op=dist.ReduceOp.SUM, group=tp_group)
+    return logits_max + sum_exp.log()
+
+
+def map_global_vocab_ids_to_local(
+    global_ids: torch.Tensor,
+    local_vocab_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Map global token IDs to local TP shard indices (0 where out-of-shard or < 0) and an in_shard mask."""
+    vocab_start, vocab_end = VocabUtility.vocab_range_from_per_partition_vocab_size(
+        local_vocab_size,
+        mpu.get_tensor_model_parallel_rank(),
+        mpu.get_tensor_model_parallel_world_size(),
+    )
+    in_shard = (global_ids >= vocab_start) & (global_ids < vocab_end)
+    local_ids = torch.where(in_shard, global_ids - vocab_start, 0)
+    return local_ids, in_shard
 
 
 def compute_topk(
@@ -59,17 +111,9 @@ def compute_topk(
     local_vocab_size = logits.size(-1)
 
     if need_log_prob:
-        # Distributed log_softmax: compute correct denominator across all TP ranks
-        local_max = logits.max(dim=-1, keepdim=True).values
-        global_max = local_max.clone()
-        dist.all_reduce(global_max, op=dist.ReduceOp.MAX, group=tp_group)
-
-        shifted = logits - global_max  # temporary tensor, released after topk
-        local_exp_sum = shifted.exp().sum(dim=-1, keepdim=True)
-        global_exp_sum = local_exp_sum.clone()
-        dist.all_reduce(global_exp_sum, op=dist.ReduceOp.SUM, group=tp_group)
-
-        local_scores = shifted - global_exp_sum.log()
+        # Distributed log_softmax: compute correct denominator across all TP ranks.
+        log_z = vocab_parallel_logsumexp(logits, tp_group)
+        local_scores = logits - log_z.unsqueeze(-1)
     else:
         # Indices-only: raw logits give the same top-k ordering, with no
         # vocab-wide temporaries and no all-reduce.
@@ -186,12 +230,9 @@ def compute_entropy(
     Args:
         cp_partition_mode: Must match the model's ``TransformerConfig.cp_partition_mode``.
     """
-    logits = output_tensor.squeeze(0) if output_tensor.dim() == 3 else output_tensor
-    if temperature != 1.0:
-        logits = logits / temperature
+    logits = prepare_packed_logits(output_tensor, temperature)
 
     tp_group = mpu.get_tensor_model_parallel_group()
-    logits = logits.contiguous()
     entropy = _VocabParallelEntropy.apply(logits, tp_group)
 
     return gather_and_slice_response([entropy], total_lengths, response_lengths, cp_partition_mode)
@@ -215,12 +256,9 @@ def compute_log_probs(
     Args:
         cp_partition_mode: Must match the model's ``TransformerConfig.cp_partition_mode``.
     """
-    logits = output_tensor.squeeze(0) if output_tensor.dim() == 3 else output_tensor
-    if temperature != 1.0:
-        logits = logits / temperature
+    logits = prepare_packed_logits(output_tensor, temperature)
 
     tp_group = mpu.get_tensor_model_parallel_group()
-    logits = logits.contiguous()
     log_probs = -fused_vocab_parallel_cross_entropy(
         logits.unsqueeze(1), packed_targets.unsqueeze(1), tp_group
     ).squeeze(-1)

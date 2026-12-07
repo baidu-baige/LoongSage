@@ -24,6 +24,12 @@ def make_minimal_config(**overrides):
         "fully_async": {
             "enable": False,
         },
+        "rollout": {
+            "partial": False,
+        },
+        "opd": {
+            "enable": False,
+        },
         "trainer": {
             "num_nodes": 1,
             "num_gpus_per_node": 1,
@@ -77,6 +83,13 @@ def make_minimal_config(**overrides):
             "m2po": {
                 "enable": False,
                 "threshold": 0.0,
+            },
+            "opsm": {
+                "enable": False,
+            },
+            "score_centering": {
+                "enable": False,
+                "topk": 128,
             },
             "ref_kl": {
                 "enable": False,
@@ -152,6 +165,33 @@ class TestMegatronValidateConfigM2PO:
                 fully_async={"enable": True},
                 trainer={"use_rollout_log_probs": True},
                 algorithm={"m2po": {"enable": True, "threshold": 0.05}},
+            )
+
+
+class TestMegatronValidateConfigScoreCentering:
+    def _run(self, **overrides):
+        return MegatronActorWorker.validate_config(make_minimal_config(**overrides))
+
+    def test_disabled_does_not_require_reinforce(self):
+        self._run(algorithm={"policy_loss": "grpo"})
+
+    def test_enabled_accepts_reinforce(self):
+        result = self._run(algorithm={"policy_loss": "reinforce", "score_centering": {"enable": True}})
+        assert result.algorithm.score_centering.topk == 128
+
+    def test_enabled_rejects_clipped_policy_loss(self):
+        with pytest.raises(ValueError, match="policy_loss=reinforce"):
+            self._run(algorithm={"policy_loss": "grpo", "score_centering": {"enable": True}})
+
+    def test_is_correction_and_rollout_log_probs_stay_exclusive(self):
+        with pytest.raises(ValueError, match="is_correction.enable and trainer.use_rollout_log_probs"):
+            self._run(
+                trainer={"use_rollout_log_probs": True},
+                algorithm={
+                    "policy_loss": "reinforce",
+                    "score_centering": {"enable": True},
+                    "is_correction": {"enable": True, "level": "token"},
+                },
             )
 
 
@@ -231,6 +271,7 @@ def test_compute_is_correction_uses_existing_loss_masks(monkeypatch):
                     "upper_bound": 2.0,
                 },
                 "m2po": {"enable": False, "threshold": 0.0},
+                "score_centering": {"enable": False},
             }
         }
     )
@@ -268,6 +309,7 @@ def test_compute_is_correction_preserves_m2po_raw_loss_masks(monkeypatch):
                     "upper_bound": 2.0,
                 },
                 "m2po": {"enable": True, "threshold": 0.05},
+                "score_centering": {"enable": False},
             }
         }
     )
@@ -283,6 +325,57 @@ def test_compute_is_correction_preserves_m2po_raw_loss_masks(monkeypatch):
 
     assert "raw_loss_masks" not in result
     assert rollout_data["raw_loss_masks"] is m2po_raw
+
+
+def test_compute_is_correction_leaves_weights_and_masks_to_score_centering(monkeypatch):
+    """With score centering the IS metrics are still reported, but no is_weights / masked loss_masks."""
+    import coda.backends.megatron.megatron_actor_worker as worker_mod
+
+    monkeypatch.setattr(worker_mod.parallel_state, "get_data_parallel_group", lambda: None)
+    monkeypatch.setattr(worker_mod, "reduce_dict", lambda metrics, group: metrics)
+
+    worker = MegatronActorWorker.__new__(MegatronActorWorker)
+    worker.config = OmegaConf.create(
+        {
+            "algorithm": {
+                "loss_agg_mode": "token-mean",
+                "is_correction": {
+                    "enable": True,
+                    "action": "mask",
+                    "level": "token",
+                    "lower_bound": 0.5,
+                    "upper_bound": 2.0,
+                },
+                "score_centering": {"enable": True},
+            }
+        }
+    )
+    loss_masks = [torch.ones(3)]
+    rollout_data = {
+        "loss_masks": loss_masks,
+        "raw_loss_masks": [m.clone() for m in loss_masks],
+        "old_log_probs": [torch.log(torch.tensor([0.25, 0.5, 1.0]))],
+        "rollout_log_probs": [torch.zeros(3)],
+    }
+
+    result = worker._compute_is_correction(step=1, rollout_data=rollout_data)
+
+    assert set(result) == {"is_metrics"}
+    assert result["is_metrics"]["train/is_clip_ratio"] == pytest.approx(1 / 3)
+
+
+def test_train_rejects_score_centering_without_rollout_topk(monkeypatch):
+    import coda.backends.megatron.megatron_actor_worker as actor_mod
+
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(actor_mod.async_calls, "maybe_finalize_async_calls", lambda: None)
+    monkeypatch.setattr(actor_mod, "get_rollout_data", lambda ref: {"tokens": [torch.zeros(3)]})
+
+    worker = MegatronActorWorker.__new__(MegatronActorWorker)
+    worker.config = OmegaConf.create({"algorithm": {"score_centering": {"enable": True}}})
+
+    with pytest.raises(ValueError, match="no rollout top-k rows"):
+        worker.train(1, "refs")
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +482,9 @@ def test_actor_advantages_source(monkeypatch, critic_enable):
         "opd": {"enable": False},
         "critic": {"enable": critic_enable},
         "trainer": {"use_rollout_log_probs": True},
-        "algorithm": {"ref_kl": {"enable": False}, "m2po": {"enable": False}},
+        "algorithm": {
+            "ref_kl": {"enable": False}, "m2po": {"enable": False}, "score_centering": {"enable": False},
+        },
     })
     worker.model = [MagicMock()]
     worker._forward_only = False
