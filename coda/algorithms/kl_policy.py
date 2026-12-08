@@ -111,7 +111,7 @@ def compute_approx_kl(
         diff = log_probs - ref_log_probs
         kl = 0.5 * diff * diff
     elif kl_type == "k3":
-        ratio = ref_log_probs - log_probs
+        ratio = torch.clamp(ref_log_probs - log_probs, min=-20.0, max=20.0)
         kl = torch.exp(ratio) - ratio - 1.0
     else:
         raise ValueError(f"unknown kl_type: {kl_type!r}")
@@ -320,7 +320,7 @@ class K3Policy(LogProbKLPolicy):
         s_cat = torch.cat(student_lp)
         t_cat = torch.cat(teacher_lp)
 
-        ratio = t_cat - s_cat
+        ratio = torch.clamp(t_cat - s_cat, min=-20.0, max=20.0)
         kl_cat = torch.exp(ratio) - ratio - 1.0
         per_token_kl = list(kl_cat.split(lengths))
         return per_token_kl, {}
