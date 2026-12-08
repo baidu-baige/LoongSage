@@ -606,10 +606,10 @@ index ee867f09cd..cd8f758ba1 100644
          device = layer.w13_weight.device
          for name in (
 diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
-index c05551108f..2fed7669c1 100644
+index 12c6651987..60eb85bb9c 100644
 --- a/python/sglang/srt/model_loader/loader.py
 +++ b/python/sglang/srt/model_loader/loader.py
-@@ -1564,6 +1564,13 @@ class DummyModelLoader(BaseModelLoader):
+@@ -1578,6 +1578,13 @@ class DummyModelLoader(BaseModelLoader):
  
              post_load_weights(model)
  
@@ -624,10 +624,10 @@ index c05551108f..2fed7669c1 100644
                  quant_method = getattr(module, "quant_method", None)
                  if quant_method is not None:
 diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
-index bf6f566840..7a74836f7c 100644
+index bf6f566840..012efbff2f 100644
 --- a/python/sglang/srt/model_loader/weight_utils.py
 +++ b/python/sglang/srt/model_loader/weight_utils.py
-@@ -2014,6 +2014,13 @@ def initialize_dummy_weights(
+@@ -2014,6 +2014,18 @@ def initialize_dummy_weights(
      the parameter's number of elements and its data type.
      """
      for name, param in model.state_dict().items():
@@ -638,14 +638,19 @@ index bf6f566840..7a74836f7c 100644
 +        # TP rank, which caused the colocate host OOM.
 +        if ".engram.embed." in name:
 +            continue
++        # Qwen4 PLE dequant scale: a ones(1) buffer that only fp8 checkpoints carry.
++        # BF16 checkpoints never ship it, so a weight sync cannot restore it and the
++        # whole n-gram embedding would stay multiplied by the random dummy value.
++        if name.endswith(".ple_embedding.ngram_embedding.weight_scale"):
++            continue
          # UE8M0 MXFP8 block scales (uint8): 127 is 2**0. Left at zero, every
          # MXFP8 weight scales to 2**-127.
          if name.endswith("weight_scale_inv") and param.dtype == torch.uint8:
 diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
-index e6504b7a48..6490263da3 100644
+index c29ff011a6..ae9d9abe24 100644
 --- a/python/sglang/srt/models/deepseek_v4.py
 +++ b/python/sglang/srt/models/deepseek_v4.py
-@@ -5989,6 +5989,16 @@ class DeepseekV4ForCausalLM(
+@@ -5992,6 +5992,16 @@ class DeepseekV4ForCausalLM(
                  f"Some weights are not initialized from checkpoints: {unloaded_params}"
              )
  
@@ -730,3 +735,33 @@ index f49892c4e1..aff5a40be5 100644
              elif isinstance(module, Inkling2AttnRes):
                  module.scale_queries()
              elif isinstance(module, Inkling2CausalLLM):
+diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
+index 120b9b5e8a..3bd6f2a52a 100644
+--- a/python/sglang/srt/models/qwen4_exp.py
++++ b/python/sglang/srt/models/qwen4_exp.py
+@@ -3025,12 +3025,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+                 f"{skipped_visual_count} visual weights"
+             )
+ 
++        self.post_load_weights()
++
++        return loaded_params
++
++    def post_load_weights(self) -> None:
++        """Pack the GDN input projections; idempotent.
++
++        Also reached from loaders that bypass ``load_weights`` (``load_format=dummy``).
++        Packing rebinds ``in_proj_qkvz`` / ``in_proj_ba`` onto one fused tensor, so it has
++        to happen before CUDA graph capture: a graph captured on the unpacked parameters
++        keeps reading their orphaned storage, which later weight updates never write and
++        ``release_memory_occupation`` discards.
++        """
+         for module in self.modules():
+             if isinstance(module, Qwen3_5GatedDeltaNet):
+                 module.finalize_fused_in_proj()
+ 
+-        return loaded_params
+-
+     def precompile_kernels_after_loading(self) -> None:
+         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
+ 
