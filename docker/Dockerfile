@@ -52,11 +52,7 @@ RUN rm -rf sglang && git clone https://github.com/sgl-project/sglang.git && cd s
 RUN pip install sgl-deep-ep==0.1.3 tml-renderers==0.4.2 xgrammar==0.2.9
 
 # loongsage
-# NOTE: the pinned commit must contain docker/patch/sglang-b7b58a5153.patch,
-# docker/patch/qwen4/megatron-bridge.patch and conf/qwen4_35b_a3b/.
-RUN git clone https://github.com/baidu-baige/LoongSage.git && cd LoongSage && git checkout 96950c6 && pip install --no-deps --no-build-isolation -e .
-#RUN git clone https://github.com/sallon88/LoongSage.git && cd LoongSage && git checkout 69b4e59 && pip install --no-deps --no-build-isolation -e .
-
+RUN git clone https://github.com/baidu-baige/LoongSage.git && cd LoongSage && pip install --no-deps --no-build-isolation -e .
 # patch
 RUN cd /sgl-workspace/sglang && git apply ../LoongSage/docker/patch/sglang-b7b58a5153.patch
 RUN cd /sgl-workspace/Megatron-LM && git apply ../LoongSage/docker/patch/dsv41/megatron-core.patch
