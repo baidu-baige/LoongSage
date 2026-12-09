@@ -306,6 +306,55 @@ def test_worker_builds_sandbox_clients_with_the_driver_run_id(monkeypatch):
     assert seen == {"type": "k8s", "run_id": "driver-run-id"}
 
 
+def test_worker_loads_custom_extensions(monkeypatch):
+    """Registries are per-process, so the actor must import coda/custom itself.
+
+    Hiding the module is what makes this a regression test: registration is
+    process-global, so once anything in the test session has imported
+    coda/custom, the names stay resolvable whether or not the worker loads them.
+    """
+    import sys
+
+    from coda.agentflow.agent import get_agent_class
+    from coda.reward import get_reward_class
+
+    monkeypatch.delitem(sys.modules, "coda.custom", raising=False)
+
+    AgentWorker(ds_configs={}, max_concurrency=1, run_id="driver-run-id")
+
+    assert "coda.custom" in sys.modules
+    assert get_agent_class("countdown") is not None
+    assert get_reward_class("countdown") is not None
+
+
+def test_dead_worker_is_replaced_only_once():
+    """All attempts in flight on a dead actor see RayActorError; one replacement."""
+    async def scenario():
+        pool = _bare_pool(1)
+        dead = pool._workers[0]
+        created = []
+
+        def _new_worker():
+            created.append(_WorkerHandle())
+            return created[-1]
+
+        pool._new_worker = _new_worker
+        tasks = [asyncio.ensure_future(pool.run_attempt(_request())) for _ in range(3)]
+        await asyncio.sleep(0)
+        assert len(dead.refs) == 3
+        for ref in dead.refs:
+            ref.error = ray.exceptions.RayActorError()
+            ref.resolve()
+
+        results = await asyncio.gather(*tasks)
+        assert all(r.error.startswith("agent worker died") for r in results)
+        assert len(created) == 1
+        assert pool._workers[0] is created[0]
+        assert pool._inflight == [0]
+
+    asyncio.run(scenario())
+
+
 def test_pool_hands_the_driver_run_id_to_every_worker(monkeypatch):
     from coda.agentflow import agent_worker as mod
 
