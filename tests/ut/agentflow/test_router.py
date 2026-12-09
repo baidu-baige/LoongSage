@@ -145,7 +145,7 @@ def make_proxy_router(trajectory_store: TrajectoryStore | None = None) -> Router
 async def proxy_client(router: Router, *, upstream_body: dict, **request_kwargs):
     """Yield ``(asgi_client, generate_request_mock)`` for proxy forwarding tests.
 
-    Mocks ``Router._forward``, the single upstream hop. The mock is called with
+    Replaces the router's pooled aiohttp session. The mock is called with
     ``method``/``url``/``headers``/``content`` and returns a response exposing
     ``status_code``, ``headers`` and ``aread()``. The real aiohttp transport is
     covered by ``TestAiohttpUpstream``.
@@ -158,12 +158,14 @@ async def proxy_client(router: Router, *, upstream_body: dict, **request_kwargs)
     """
     request_mock = AsyncMock(**request_kwargs)
 
-    async def forward(method, url, headers, body):
-        resp = await request_mock(method=method, url=url, headers=headers, content=body)
-        return await resp.aread(), resp.status_code, dict(resp.headers), resp.headers.get("content-type") or None
+    @asynccontextmanager
+    async def fake_request(method, url, *, headers, data):
+        resp = await request_mock(method=method, url=url, headers=headers, content=data)
+        yield MagicMock(read=resp.aread, status=resp.status_code, headers=resp.headers)
 
+    session = MagicMock(request=fake_request)
     async with make_client(router, upstream_body=upstream_body) as client:
-        with patch.object(router, "_forward", side_effect=forward):
+        with patch.object(router, "_get_generate_session", return_value=session):
             yield client, request_mock
 
 

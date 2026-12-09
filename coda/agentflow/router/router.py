@@ -589,15 +589,15 @@ class Router:
                 body_bytes = self._set_routed_dp_rank(body_bytes, slot)
                 target_url = f"{slot.worker_url.rstrip('/')}/generate"
 
-                content, status_code, resp_headers, media_type = await self._forward(
-                    request.method, target_url, headers, body_bytes
-                )
-                return Response(
-                    content=content,
-                    status_code=status_code,
-                    headers=filter_headers(resp_headers),
-                    media_type=media_type,
-                )
+                async with self._get_generate_session().request(
+                    request.method, target_url, headers=headers, data=body_bytes
+                ) as worker_response:
+                    return Response(
+                        content=await worker_response.read(),
+                        status_code=worker_response.status,
+                        headers=filter_headers(dict(worker_response.headers)),
+                        media_type=worker_response.headers.get("content-type") or None,
+                    )
             except RuntimeError as exc:
                 return JSONResponse(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -628,13 +628,6 @@ class Router:
             )
             self._generate_session_loop = asyncio.get_running_loop()
         return self._generate_session
-
-    async def _forward(
-        self, method: str, url: str, headers: dict[str, str], body: bytes
-    ) -> tuple[bytes, int, dict[str, str], str | None]:
-        """Forward one request to a worker over the pooled session."""
-        async with self._get_generate_session().request(method, url, headers=headers, data=body) as resp:
-            return await resp.read(), resp.status, dict(resp.headers), resp.headers.get("content-type") or None
 
     async def _close_generate_session(self) -> None:
         """Close the aiohttp session on the loop that owns it (the router thread's loop)."""
