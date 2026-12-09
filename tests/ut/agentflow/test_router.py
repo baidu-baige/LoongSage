@@ -3,9 +3,12 @@
 import asyncio
 import importlib.util
 import json
+import threading
+from collections import Counter
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import httpx
 import pytest
 from fastapi import status
@@ -66,6 +69,8 @@ ROUTER_BASE_CONFIG = {
     "accumulate_reasoning": False,
     "rollout_worker_load_threshold": 4,
     "max_connections": 512,
+    "agent_server_keepalive_seconds": 30,
+    "rollout_client_keepalive_seconds": 10,
     "middleware": {},
 }
 
@@ -140,23 +145,27 @@ def make_proxy_router(trajectory_store: TrajectoryStore | None = None) -> Router
 async def proxy_client(router: Router, *, upstream_body: dict, **request_kwargs):
     """Yield ``(asgi_client, generate_request_mock)`` for proxy forwarding tests.
 
-    ``Router.proxy`` builds a throwaway ``httpx.AsyncClient`` per forward, so the
-    seam for tests is the constructor rather than a router attribute. The ASGI
-    test client is created *before* the patch goes live, so it keeps the real
-    httpx implementation and only the proxy's client is mocked.
+    Replaces the router's pooled aiohttp session. The mock is called with
+    ``method``/``url``/``headers``/``content`` and returns a response exposing
+    ``status_code``, ``headers`` and ``aread()``. The real aiohttp transport is
+    covered by ``TestAiohttpUpstream``.
 
     Args:
         router: The router under test.
         upstream_body: Body injected as ``request.state.upstream_body``.
-        request_kwargs: Forwarded to the ``AsyncMock`` standing in for
-            ``AsyncClient.request`` (e.g. ``return_value`` or ``side_effect``).
+        request_kwargs: Forwarded to the ``AsyncMock`` standing in for the
+            upstream request (e.g. ``return_value`` or ``side_effect``).
     """
+    request_mock = AsyncMock(**request_kwargs)
+
+    @asynccontextmanager
+    async def fake_request(method, url, *, headers, data):
+        resp = await request_mock(method=method, url=url, headers=headers, content=data)
+        yield MagicMock(read=resp.aread, status=resp.status_code, headers=resp.headers)
+
+    session = MagicMock(request=fake_request)
     async with make_client(router, upstream_body=upstream_body) as client:
-        request_mock = AsyncMock(**request_kwargs)
-        generate_client = MagicMock()
-        generate_client.request = request_mock
-        generate_client.aclose = AsyncMock()
-        with patch.object(httpx, "AsyncClient", return_value=generate_client):
+        with patch.object(router, "_get_generate_session", return_value=session):
             yield client, request_mock
 
 
@@ -1027,7 +1036,7 @@ class TestProxyForwarding:
         async with proxy_client(
             router,
             upstream_body={"messages": [{"role": "user", "content": "hi"}]},
-            side_effect=httpx.RequestError("Connection refused"),
+            side_effect=aiohttp.ClientConnectionError("Connection refused"),
         ) as (client, _):
             response = await client.post(
                 "/req-001/0/v1/chat/completions",
@@ -1296,3 +1305,155 @@ class TestDpAttentionRouting:
         forwarded = json.loads(request_mock.await_args.kwargs["content"])
         assert forwarded["routed_dp_rank"] == 0
         assert request_mock.await_args.kwargs["url"] == "http://w1:8888/generate"
+
+
+# ---------------------------------------------------------------------------
+# aiohttp upstream client (real transport against a local fake worker)
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def fake_worker(mode: str = "ok"):
+    """Run a raw HTTP/1.1 worker on 127.0.0.1 and yield ``(url, stats)``.
+
+    mode: ``ok`` answers and keeps the connection alive, ``drop`` closes without answering,
+    ``status500`` answers HTTP 500. ``stats`` counts ``connections`` and ``requests``.
+    """
+    stats: Counter[str] = Counter()
+    writers: set[asyncio.StreamWriter] = set()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        stats["connections"] += 1
+        writers.add(writer)
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = next(
+                    (int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")
+                     if line.lower().startswith(b"content-length:")),
+                    0,
+                )
+                body = await reader.readexactly(length) if length else b""
+                stats["requests"] += 1
+                if mode == "drop":
+                    break
+                code, reason = (500, "Internal Server Error") if mode == "status500" else (200, "OK")
+                payload = json.dumps({"text": "ok", "echo": json.loads(body or b"{}")}).encode()
+                writer.write(
+                    f"HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writers.discard(writer)
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", stats
+    finally:
+        for writer in list(writers):
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+def make_aiohttp_router(worker_url: str) -> Router:
+    """Router using the pooled aiohttp upstream client, with one routable worker."""
+    router = make_router()
+    router.slot_request_counts[slot(worker_url)] = 0
+    return router
+
+
+AIOHTTP_UPSTREAM_BODY = {"input_ids": [1, 2, 3], "rid": build_request_id("req-001", 0)}
+
+class TestAiohttpUpstream:
+    """Forwarding over one pooled aiohttp session instead of a client per request."""
+
+    @pytest.mark.asyncio
+    async def test_forwards_and_reuses_pooled_connection(self):
+        """Body, status and JSON pass through; sequential forwards share one connection."""
+        async with fake_worker("ok") as (url, stats):
+            router = make_aiohttp_router(url)
+            try:
+                async with make_client(router, upstream_body=AIOHTTP_UPSTREAM_BODY) as client:
+                    responses = [
+                        await client.post("/req-001/0/v1/chat/completions", json={"messages": []})
+                        for _ in range(3)
+                    ]
+            finally:
+                await router.shutdown()
+
+        assert [r.status_code for r in responses] == [status.HTTP_200_OK] * 3
+        assert responses[0].json() == {"text": "ok", "echo": AIOHTTP_UPSTREAM_BODY}
+        assert responses[0].headers["content-type"] == "application/json"
+        assert stats == Counter(connections=1, requests=3)
+        assert router.slot_request_counts[slot(url)] == 0
+
+    @pytest.mark.asyncio
+    async def test_dropped_connection_returns_502_without_resend(self):
+        """The worker may already be generating, so a dropped request is never resent."""
+        async with fake_worker("drop") as (url, stats):
+            router = make_aiohttp_router(url)
+            try:
+                async with make_client(router, upstream_body=AIOHTTP_UPSTREAM_BODY) as client:
+                    response = await client.post("/req-001/0/v1/chat/completions", json={"messages": []})
+            finally:
+                await router.shutdown()
+
+        assert response.status_code == status.HTTP_502_BAD_GATEWAY
+        assert stats["requests"] == 1
+        assert router.slot_request_counts[slot(url)] == 0
+
+    @pytest.mark.asyncio
+    async def test_worker_5xx_forwarded_without_resend(self):
+        """An HTTP 5xx is a real worker answer: forwarded unchanged, not retried."""
+        async with fake_worker("status500") as (url, stats):
+            router = make_aiohttp_router(url)
+            try:
+                async with make_client(router, upstream_body=AIOHTTP_UPSTREAM_BODY) as client:
+                    response = await client.post("/req-001/0/v1/chat/completions", json={"messages": []})
+            finally:
+                await router.shutdown()
+
+        assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+        assert response.json()["text"] == "ok"
+        assert stats["requests"] == 1
+
+    @pytest.mark.asyncio
+    async def test_unreachable_worker_returns_502(self):
+        """Connection refused maps to 502 like the httpx path and releases the slot."""
+        url = "http://127.0.0.1:1"  # privileged port, nothing listens: connection refused
+        router = make_aiohttp_router(url)
+        try:
+            async with make_client(router, upstream_body=AIOHTTP_UPSTREAM_BODY) as client:
+                response = await client.post("/req-001/0/v1/chat/completions", json={"messages": []})
+        finally:
+            await router.shutdown()
+
+        assert response.status_code == status.HTTP_502_BAD_GATEWAY
+        assert "Upstream request failed" in response.json()["error"]
+        assert router.slot_request_counts[slot(url)] == 0
+
+    @pytest.mark.asyncio
+    async def test_shutdown_closes_session_owned_by_another_loop(self):
+        """In production the session lives on the router thread's loop; shutdown runs elsewhere."""
+        router = make_aiohttp_router("http://w1:8888")
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        try:
+            async def _create():
+                return router._get_generate_session()
+
+            session = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_create(), loop))
+            assert not session.closed
+            await router.shutdown()
+            assert session.closed
+            assert router._generate_session is None
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+            loop.close()
