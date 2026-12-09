@@ -96,11 +96,6 @@ data_sources:
 multimodal:
   enable: false
   modalities: [image]     # only image is implemented; video / audio are reserved
-  image:
-    # Router pre-resize bounds (global). Qwen3-VL emits 1 image token per 32x32 pixels.
-    # min_pixels must be >= the processor's shortest_edge and max_pixels <= its longest_edge.
-    min_pixels: 65536
-    max_pixels: 16777216    # 4096x4096 -> at most 16384 image tokens per image
 
 rollout:
   partial: false
@@ -148,6 +143,13 @@ rollout:
 
 agentflow:
   dump_trajectory_path: ""
+  sandbox_cleanup_timeout_seconds: 60 # Max time spent deleting live sandboxes when the trainer exits.
+  # Ray actors that run agent attempts out of process. Agent work is pure Python, so
+  # doing it in the driver process caps rollout throughput however many trajectories
+  # are in flight. Set 0 to keep agents in the driver process.
+  agent_workers: 8
+  # Thread-pool size inside one agent worker; bounds the trajectories it runs at once.
+  agent_worker_max_concurrency: 512
   router:
     ip: "" # When empty (default), the router auto-resolves to the local machine's routable IP at runtime.
     port: 0 # When zero, the router auto-assigns a free port at runtime.
@@ -210,6 +212,7 @@ megatron:
     virtual_pipeline_model_parallel_size: null
     context_parallel_size: 1
     cp_partition_mode: zigzag
+    max_seqlen_per_dp_cp_rank: ${trainer.max_tokens_per_gpu}  # only to pass MCore's sequence_packing_scheduler check
     expert_model_parallel_size: 1
     expert_tensor_parallel_size: null
     overlap_p2p_comm: false
@@ -232,7 +235,6 @@ megatron:
     chunked_optimizer_state_offload: false
     optimizer_state_offload_fraction: 1.0
     optimizer_state_offload_chunk_size_mb: 1024
-    optimizer_state_offload_chunk_masters: false
   scheduler:
     lr_warmup_steps: 0
     lr_decay_steps: 1
@@ -297,6 +299,7 @@ opd:
     virtual_pipeline_model_parallel_size: null
     context_parallel_size: 1
     cp_partition_mode: zigzag
+    max_seqlen_per_dp_cp_rank: ${trainer.max_tokens_per_gpu}  # only to pass MCore's sequence_packing_scheduler check
     expert_model_parallel_size: 1
     expert_tensor_parallel_size: null
     overlap_p2p_comm: false

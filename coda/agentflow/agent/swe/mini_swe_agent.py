@@ -8,6 +8,7 @@ import logging
 import os
 import platform
 import shlex
+import threading
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -24,10 +25,16 @@ from minisweagent.models.litellm_model import LitellmModel
 from minisweagent.models.utils.retry import retry
 
 from coda.agentflow.agent import BaseAgent, register_agent
+from coda.agentflow.sandbox import ExecutionCancelled
 from coda.agentflow.utils import CONTEXT_LENGTH_EXCEEDED, require_docker_image
 from coda.reward.reward import Reward
 
 logger = logging.getLogger(__name__)
+
+# How long a cancelled attempt waits for its agent thread to reach the next
+# cancellation checkpoint. The in-flight command is killed by the watcher, so this
+# only has to cover one model call that was already running.
+_CANCEL_GRACE_SECONDS = 10.0
 
 # Load swebench.yaml once at module level — contains the complete 7-step workflow
 # instance_template (with {{task}} Jinja2 placeholder) and observation_template.
@@ -123,7 +130,6 @@ def _is_context_length_exceeded_error(exc: BaseException) -> bool:
     return CONTEXT_LENGTH_EXCEEDED in text or "exhausted" in text
 
 
-
 class CodaSandboxEnvironment:
     """mini-swe-agent Environment that delegates shell execution to a CODA SandboxClient.
 
@@ -138,23 +144,36 @@ class CodaSandboxEnvironment:
     testbed virtualenv on ``PATH``) supply it via config; the default is a no-op.
     """
 
-    def __init__(self, execute: Any, cwd: str = "/testbed", shell_prefix: str = "") -> None:
+    def __init__(
+        self,
+        execute: Any,
+        cwd: str = "/testbed",
+        shell_prefix: str = "",
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         self._execute = execute
         self._cwd = cwd
         self._shell_prefix = shell_prefix
+        self._cancel_event = cancel_event
         # mini-swe-agent accesses env.config.cwd
         self.config = type("_Cfg", (), {"cwd": cwd, "to_dict": lambda s: {"cwd": cwd}})()
+
+    def _check_cancelled(self) -> None:
+        """Abort the agent thread when its attempt has been cancelled."""
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise ExecutionCancelled("attempt cancelled")
 
     def execute(self, action: dict | str, cwd: str = "", *, timeout: int | None = None) -> dict[str, Any]:
         """Execute a shell command inside the sandbox pod."""
         from minisweagent.exceptions import Submitted
 
+        self._check_cancelled()
         command = action.get("command", "") if isinstance(action, dict) else action
         if self._shell_prefix:
             command = f"bash -c {shlex.quote(self._shell_prefix + command)}"
         workdir = cwd or self._cwd
         try:
-            result = self._execute(command, workdir=workdir)
+            result = self._execute(command, workdir=workdir, cancel_event=self._cancel_event)
             # A timed-out command returns -1 with no output. Without surfacing the
             # reason the model cannot tell it apart from a command that printed
             # nothing, so it retries the same hung command and each retry burns the
@@ -164,6 +183,8 @@ class CodaSandboxEnvironment:
                 "returncode": result.get("exit_code", -1),
                 "exception_info": result.get("error", "") if result.get("timed_out") else "",
             }
+        except ExecutionCancelled:
+            raise
         except Exception as e:
             output = {"output": "", "returncode": -1, "exception_info": str(e)}
 
@@ -198,10 +219,17 @@ class FormatErrorLimitedAgent(DefaultAgent):
     with thousands of useless tokens.
     """
 
-    def __init__(self, *args, max_consecutive_format_errors: int = 3, **kwargs):
+    def __init__(
+        self,
+        *args,
+        max_consecutive_format_errors: int = 3,
+        cancel_event: threading.Event | None = None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         self.max_consecutive_format_errors = max_consecutive_format_errors
         self._consecutive_format_errors = 0
+        self._cancel_event = cancel_event
 
     def run(self, task: str = "", messages: list[dict] | None = None, **kwargs) -> dict:
         """Run the agent loop, optionally resuming an existing message history."""
@@ -216,6 +244,8 @@ class FormatErrorLimitedAgent(DefaultAgent):
             self.messages = deepcopy(messages)
             self.n_calls = sum(message.get("role") == "assistant" for message in self.messages)
         while True:
+            if self._cancel_event is not None and self._cancel_event.is_set():
+                raise ExecutionCancelled("attempt cancelled")
             try:
                 self.step()
                 self._consecutive_format_errors = 0
@@ -371,21 +401,38 @@ class SWEAgent(BaseAgent):
             "MSWEA_MODEL_RETRY_STOP_AFTER_ATTEMPT", "1"
         )  # disable tenacity retry for same reason as num_retries=0
 
-        env = CodaSandboxEnvironment(execute, cwd=cwd, shell_prefix=self.shell_prefix)
+        cancel_event = threading.Event()
+        env = CodaSandboxEnvironment(
+            execute, cwd=cwd, shell_prefix=self.shell_prefix, cancel_event=cancel_event
+        )
 
         model = get_model(config=model_cfg)
         model.http_keepalive_seconds = self.http_keepalive_seconds
         agent = FormatErrorLimitedAgent(
             model, env,
             max_consecutive_format_errors=self.max_consecutive_format_errors,
+            cancel_event=cancel_event,
             **agent_cfg,
         )
+        run_future = asyncio.ensure_future(
+            asyncio.to_thread(agent.run, task=problem_statement, messages=resume_messages)
+        )
+        # A cancelled attempt that outlives the grace period leaves this future
+        # unawaited; consume its result so asyncio does not warn about it.
+        run_future.add_done_callback(lambda future: future.cancelled() or future.exception())
         try:
-            result = await asyncio.to_thread(
-                agent.run,
-                task=problem_statement,
-                messages=resume_messages,
-            )
+            result = await asyncio.shield(run_future)
+        except asyncio.CancelledError:
+            # A cancelled attempt must not pin the worker actor: the loop checkpoint
+            # stops the agent thread at its next step and cancel_event kills the
+            # in-flight sandbox command, so this wait only has to cover one model call.
+            cancel_event.set()
+            await asyncio.wait({run_future}, timeout=_CANCEL_GRACE_SECONDS)
+            if not run_future.done():
+                logger.warning(
+                    "SWEAgent: cancelled agent thread still running after %.0fs", _CANCEL_GRACE_SECONDS
+                )
+            raise
         except Exception as e:
             if _is_context_length_exceeded_error(e):
                 logger.warning(
