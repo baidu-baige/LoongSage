@@ -11,6 +11,7 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Callable
 
+import aiohttp
 import httpx
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request, status
@@ -78,10 +79,6 @@ SESSION_PROXY_ROUTES = (
     "/v1/responses",
     "/v1/responses/compact",
 )
-
-
-class _UpstreamRequestError(Exception):
-    """Transport-level failure forwarding to a worker over aiohttp (mapped to 502)."""
 
 
 def filter_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -152,11 +149,10 @@ class Router:
             timeout=config.proxy_timeout_seconds,
             limits=httpx.Limits(max_connections=self._max_connections),
         )
-        self._use_aiohttp = bool(config.use_aiohttp)
-        self._keepalive_seconds = float(config.keepalive_seconds)
-        self._upstream_keepalive_seconds = float(config.upstream_keepalive_seconds)
+        self._agent_server_keepalive_seconds = float(config.agent_server_keepalive_seconds)
+        self._rollout_client_keepalive_seconds = float(config.rollout_client_keepalive_seconds)
         # aiohttp sessions bind to the loop they start on; built lazily on the router loop.
-        self._generate_session: Any = None
+        self._generate_session: aiohttp.ClientSession | None = None
         self._generate_session_loop: asyncio.AbstractEventLoop | None = None
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
@@ -593,25 +589,9 @@ class Router:
                 body_bytes = self._set_routed_dp_rank(body_bytes, slot)
                 target_url = f"{slot.worker_url.rstrip('/')}/generate"
 
-                if self._use_aiohttp:
-                    content, status_code, resp_headers, media_type = await self._forward_aiohttp(
-                        request.method, target_url, headers, body_bytes
-                    )
-                else:
-                    generate_client = httpx.AsyncClient(timeout=self.config.proxy_timeout_seconds)
-                    try:
-                        worker_response = await generate_client.request(
-                            method=request.method,
-                            url=target_url,
-                            headers=headers,
-                            content=body_bytes,
-                        )
-                        content = await worker_response.aread()
-                    finally:
-                        await generate_client.aclose()
-                    status_code = worker_response.status_code
-                    resp_headers = dict(worker_response.headers)
-                    media_type = worker_response.headers.get("content-type") or None
+                content, status_code, resp_headers, media_type = await self._forward(
+                    request.method, target_url, headers, body_bytes
+                )
                 return Response(
                     content=content,
                     status_code=status_code,
@@ -623,25 +603,25 @@ class Router:
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     content={"error": str(exc)},
                 )
-            except (httpx.RequestError, _UpstreamRequestError) as exc:
-                logger.error("[proxy] %s -> %s: %s", request_id, slot, exc)
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                # Never resent: the worker may already be generating.
+                error = f"{type(exc).__name__}: {exc}"
+                logger.error("[proxy] %s -> %s: %s", request_id, slot, error)
                 return JSONResponse(
                     status_code=status.HTTP_502_BAD_GATEWAY,
-                    content={"error": f"Upstream request failed: {exc}"},
+                    content={"error": f"Upstream request failed: {error}"},
                 )
             finally:
                 if slot is not None:
                     self._finish_slot(slot)
 
-    def _get_generate_session(self) -> Any:
+    def _get_generate_session(self) -> aiohttp.ClientSession:
         """Return the pooled aiohttp session for /generate, creating it on the current loop."""
-        import aiohttp
-
         if self._generate_session is None or self._generate_session.closed:
             self._generate_session = aiohttp.ClientSession(
                 connector=aiohttp.TCPConnector(
                     limit=self._max_connections,
-                    keepalive_timeout=self._upstream_keepalive_seconds,
+                    keepalive_timeout=self._rollout_client_keepalive_seconds,
                 ),
                 timeout=aiohttp.ClientTimeout(total=self.config.proxy_timeout_seconds),
                 auto_decompress=False,  # pass upstream bytes through untouched
@@ -649,17 +629,12 @@ class Router:
             self._generate_session_loop = asyncio.get_running_loop()
         return self._generate_session
 
-    async def _forward_aiohttp(
+    async def _forward(
         self, method: str, url: str, headers: dict[str, str], body: bytes
     ) -> tuple[bytes, int, dict[str, str], str | None]:
-        """Forward one request over the pooled session; transport errors become 502."""
-        import aiohttp
-
-        try:
-            async with self._get_generate_session().request(method, url, headers=headers, data=body) as resp:
-                return await resp.read(), resp.status, dict(resp.headers), resp.headers.get("content-type") or None
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-            raise _UpstreamRequestError(f"{type(exc).__name__}: {exc}") from exc
+        """Forward one request to a worker over the pooled session."""
+        async with self._get_generate_session().request(method, url, headers=headers, data=body) as resp:
+            return await resp.read(), resp.status, dict(resp.headers), resp.headers.get("content-type") or None
 
     async def _close_generate_session(self) -> None:
         """Close the aiohttp session on the loop that owns it (the router thread's loop)."""
@@ -704,7 +679,7 @@ class Router:
         self._server = uvicorn.Server(
             uvicorn.Config(
                 self.app, host=host, port=port, log_level="warning",
-                timeout_keep_alive=self._keepalive_seconds,
+                timeout_keep_alive=self._agent_server_keepalive_seconds,
             )
         )
         self._startup_error = None

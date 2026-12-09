@@ -34,10 +34,10 @@ def _make_config(rollout_mode: str = "single_turn", retry_limit: int = 1) -> Mag
     cfg.agentflow.router.proxy_timeout_seconds = 30
     cfg.agentflow.router.max_connections = 100
     cfg.agentflow.router.abort_timeout_seconds = 600
-    cfg.agentflow.router.keepalive_seconds = 30
-    cfg.agentflow.router.agent_keepalive_seconds = 10
-    cfg.agentflow.router.upstream_keepalive_seconds = 10
-    cfg.rollout.env_vars = {"SGLANG_TIMEOUT_KEEP_ALIVE": "30"}
+    cfg.agentflow.router.agent_server_keepalive_seconds = 30
+    cfg.agentflow.router.agent_client_keepalive_seconds = 10
+    cfg.agentflow.router.rollout_client_keepalive_seconds = 10
+    cfg.rollout.env_vars.SGLANG_TIMEOUT_KEEP_ALIVE = "30"
     # Keep agents in the driver process. Left unset, a MagicMock attribute would read
     # as a worker count and start Ray actors.
     cfg.agentflow.agent_workers = 0
@@ -1674,12 +1674,12 @@ class TestExecuteSingleTurn:
 # check_keepalive_config
 # ---------------------------------------------------------------------------
 
-def _keepalive_config(keepalive=30, agent=10, upstream=10, sglang="30"):
+def _keepalive_config(agent_server=30, agent_client=10, rollout_client=10, sglang="30"):
     return OmegaConf.create({
         "agentflow": {"router": {
-            "keepalive_seconds": keepalive,
-            "agent_keepalive_seconds": agent,
-            "upstream_keepalive_seconds": upstream,
+            "agent_server_keepalive_seconds": agent_server,
+            "agent_client_keepalive_seconds": agent_client,
+            "rollout_client_keepalive_seconds": rollout_client,
         }},
         "rollout": {"env_vars": {"SGLANG_TIMEOUT_KEEP_ALIVE": sglang}},
     })
@@ -1691,9 +1691,9 @@ def test_keepalive_defaults_pass():
 
 
 @pytest.mark.parametrize("kwargs, key", [
-    ({"keepalive": 15}, "agent_keepalive_seconds"),  # agent -> router margin 5s
-    ({"agent": 30}, "agent_keepalive_seconds"),  # client not below server
-    ({"sglang": "15"}, "upstream_keepalive_seconds"),  # router -> SGLang margin 5s
+    ({"agent_server": 15}, "agent_client_keepalive_seconds"),  # agent -> router margin 5s
+    ({"agent_client": 30}, "agent_client_keepalive_seconds"),  # client not below server
+    ({"sglang": "15"}, "rollout_client_keepalive_seconds"),  # router -> SGLang margin 5s
 ])
 def test_keepalive_margin_too_small_rejected(kwargs, key):
     with pytest.raises(ValueError, match=key):

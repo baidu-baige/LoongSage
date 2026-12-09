@@ -126,7 +126,7 @@ def _model(api_base: str):
         cost_tracking="ignore_errors",
         model_kwargs={"api_base": api_base, "api_key": "not-needed", "timeout": 30, "num_retries": 0},
     )
-    model.http_keepalive_seconds = 10  # SWEAgent sets this from agentflow.router.agent_keepalive_seconds
+    model.http_keepalive_seconds = 10  # SWEAgent sets this from agentflow.router.agent_client_keepalive_seconds
     return model
 
 

@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import httpx
 import pytest
 from fastapi import status
@@ -68,9 +69,8 @@ ROUTER_BASE_CONFIG = {
     "accumulate_reasoning": False,
     "rollout_worker_load_threshold": 4,
     "max_connections": 512,
-    "use_aiohttp": False,
-    "keepalive_seconds": 30,
-    "upstream_keepalive_seconds": 10,
+    "agent_server_keepalive_seconds": 30,
+    "rollout_client_keepalive_seconds": 10,
     "middleware": {},
 }
 
@@ -145,23 +145,25 @@ def make_proxy_router(trajectory_store: TrajectoryStore | None = None) -> Router
 async def proxy_client(router: Router, *, upstream_body: dict, **request_kwargs):
     """Yield ``(asgi_client, generate_request_mock)`` for proxy forwarding tests.
 
-    ``Router.proxy`` builds a throwaway ``httpx.AsyncClient`` per forward, so the
-    seam for tests is the constructor rather than a router attribute. The ASGI
-    test client is created *before* the patch goes live, so it keeps the real
-    httpx implementation and only the proxy's client is mocked.
+    Mocks ``Router._forward``, the single upstream hop. The mock is called with
+    ``method``/``url``/``headers``/``content`` and returns a response exposing
+    ``status_code``, ``headers`` and ``aread()``. The real aiohttp transport is
+    covered by ``TestAiohttpUpstream``.
 
     Args:
         router: The router under test.
         upstream_body: Body injected as ``request.state.upstream_body``.
-        request_kwargs: Forwarded to the ``AsyncMock`` standing in for
-            ``AsyncClient.request`` (e.g. ``return_value`` or ``side_effect``).
+        request_kwargs: Forwarded to the ``AsyncMock`` standing in for the
+            upstream request (e.g. ``return_value`` or ``side_effect``).
     """
+    request_mock = AsyncMock(**request_kwargs)
+
+    async def forward(method, url, headers, body):
+        resp = await request_mock(method=method, url=url, headers=headers, content=body)
+        return await resp.aread(), resp.status_code, dict(resp.headers), resp.headers.get("content-type") or None
+
     async with make_client(router, upstream_body=upstream_body) as client:
-        request_mock = AsyncMock(**request_kwargs)
-        generate_client = MagicMock()
-        generate_client.request = request_mock
-        generate_client.aclose = AsyncMock()
-        with patch.object(httpx, "AsyncClient", return_value=generate_client):
+        with patch.object(router, "_forward", side_effect=forward):
             yield client, request_mock
 
 
@@ -1032,7 +1034,7 @@ class TestProxyForwarding:
         async with proxy_client(
             router,
             upstream_body={"messages": [{"role": "user", "content": "hi"}]},
-            side_effect=httpx.RequestError("Connection refused"),
+            side_effect=aiohttp.ClientConnectionError("Connection refused"),
         ) as (client, _):
             response = await client.post(
                 "/req-001/0/v1/chat/completions",
@@ -1304,7 +1306,7 @@ class TestDpAttentionRouting:
 
 
 # ---------------------------------------------------------------------------
-# aiohttp upstream client (use_aiohttp=True)
+# aiohttp upstream client (real transport against a local fake worker)
 # ---------------------------------------------------------------------------
 
 
@@ -1358,7 +1360,7 @@ async def fake_worker(mode: str = "ok"):
 
 def make_aiohttp_router(worker_url: str) -> Router:
     """Router using the pooled aiohttp upstream client, with one routable worker."""
-    router = make_router(use_aiohttp=True)
+    router = make_router()
     router.slot_request_counts[slot(worker_url)] = 0
     return router
 

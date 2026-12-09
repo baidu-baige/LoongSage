@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import copy
+import functools
 import json
 import logging
 import os
@@ -49,18 +50,15 @@ _MIN_KEEPALIVE_MARGIN_SECONDS = 10
 
 def check_keepalive_config(config) -> None:
     """Fail fast unless each client keep-alive is well below its server's keep-alive."""
-    router_cfg = config.agentflow.router
-    pairs = (
-        ("agentflow.router.agent_keepalive_seconds", router_cfg.agent_keepalive_seconds,
-         "agentflow.router.keepalive_seconds", router_cfg.keepalive_seconds),
-        ("agentflow.router.upstream_keepalive_seconds", router_cfg.upstream_keepalive_seconds,
-         "rollout.env_vars.SGLANG_TIMEOUT_KEEP_ALIVE", config.rollout.env_vars["SGLANG_TIMEOUT_KEEP_ALIVE"]),
-    )
-    for client_key, client_value, server_key, server_value in pairs:
-        if float(server_value) - float(client_value) < _MIN_KEEPALIVE_MARGIN_SECONDS:
+    for client_key, server_key in (
+        ("agentflow.router.agent_client_keepalive_seconds", "agentflow.router.agent_server_keepalive_seconds"),
+        ("agentflow.router.rollout_client_keepalive_seconds", "rollout.env_vars.SGLANG_TIMEOUT_KEEP_ALIVE"),
+    ):
+        client, server = (float(functools.reduce(getattr, key.split("."), config)) for key in (client_key, server_key))
+        if server - client < _MIN_KEEPALIVE_MARGIN_SECONDS:
             raise ValueError(
-                f"{client_key}={client_value} must be at least {_MIN_KEEPALIVE_MARGIN_SECONDS}s below "
-                f"{server_key}={server_value}, so the client closes idle connections before the server does"
+                f"{client_key}={client:g} must be at least {_MIN_KEEPALIVE_MARGIN_SECONDS}s below "
+                f"{server_key}={server:g}, so the client closes idle connections before the server does"
             )
 
 
@@ -136,7 +134,7 @@ class AgentFlow:
 
         self._max_connections = int(self.config.agentflow.router.max_connections)
         check_keepalive_config(self.config)
-        self._agent_keepalive_seconds = float(self.config.agentflow.router.agent_keepalive_seconds)
+        self._agent_client_keepalive_seconds = float(self.config.agentflow.router.agent_client_keepalive_seconds)
         # Per-request generation + shared bounded control client, both gated by a
         # semaphore -> each pool's C~=1 so httpcore's O(C^2) _assign stays cheap.
         self._generate_sem = asyncio.Semaphore(self._max_connections)
@@ -600,7 +598,7 @@ class AgentFlow:
             agent_kwargs = {
                 "router_url": f"{self.router_url}/{traj.trajectory_id}/{attempt_id}",
                 "max_response_len_per_trajectory": max_response_len_per_trajectory,
-                "http_keepalive_seconds": self._agent_keepalive_seconds,
+                "http_keepalive_seconds": self._agent_client_keepalive_seconds,
             }
             if self.agent_worker_pool is None:
                 agent = agent_class(
