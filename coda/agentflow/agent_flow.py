@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import copy
+import functools
 import json
 import logging
 import os
@@ -29,15 +30,36 @@ from coda.agentflow.tokenizer_manager import (
     BaseTokenizerManager,
     create_tokenizer_manager,
 )
-from coda.agentflow.agent import get_agent_class
-from coda.agentflow.sandbox import SandboxClient, create_sandbox_client
+from coda.agentflow.agent_worker import (
+    AgentWorkerPool,
+    AttemptRequest,
+    build_data_source_context,
+)
+from coda.agentflow.sandbox import SandboxClient
+from coda.agentflow.sandbox.base import RUN_LABEL, close_and_delete_all
 from coda.agentflow.utils import CONTEXT_LENGTH_EXCEEDED, setup_sandbox
-from coda.reward import create_reward_fn
 
 logger = logging.getLogger(__name__)
 
 _ROLLOUT_SINGLE_TURN = "single_turn"
 _ROLLOUT_MULTI_TURN = "multi_turn"
+# Min gap between a client's keep-alive and its server's: a client stalled longer than this
+# would reuse a connection the server already closed.
+_MIN_KEEPALIVE_MARGIN_SECONDS = 10
+
+
+def check_keepalive_config(config) -> None:
+    """Fail fast unless each client keep-alive is well below its server's keep-alive."""
+    for client_key, server_key in (
+        ("agentflow.router.agent_client_keepalive_seconds", "agentflow.router.agent_server_keepalive_seconds"),
+        ("agentflow.router.rollout_client_keepalive_seconds", "rollout.env_vars.SGLANG_TIMEOUT_KEEP_ALIVE"),
+    ):
+        client, server = (float(functools.reduce(getattr, key.split("."), config)) for key in (client_key, server_key))
+        if server - client < _MIN_KEEPALIVE_MARGIN_SECONDS:
+            raise ValueError(
+                f"{client_key}={client:g} must be at least {_MIN_KEEPALIVE_MARGIN_SECONDS}s below "
+                f"{server_key}={server:g}, so the client closes idle connections before the server does"
+            )
 
 
 def get_rollout_mode(ds_unit) -> str:
@@ -98,6 +120,9 @@ class AgentFlow:
         self.ds_sandbox_clients: dict[int, SandboxClient | None] = {}
         self._sandbox_ids: dict[str, str] = {}
         self._sandbox_contexts: dict[str, dict[str, Any]] = {}
+        # Set once the exit-time sweep has run, so the signal handler and main()'s
+        # finally do not repeat it.
+        self._sandboxes_deleted = False
         # Optional per-data-source cap (sandbox.max_concurrency) on sandboxes in use,
         # i.e. on concurrent multi-turn attempts of that source.
         self._ds_sandbox_sems: dict[int, asyncio.Semaphore] = {}
@@ -108,6 +133,8 @@ class AgentFlow:
         self._resources = contextlib.AsyncExitStack()
 
         self._max_connections = int(self.config.agentflow.router.max_connections)
+        check_keepalive_config(self.config)
+        self._agent_client_keepalive_seconds = float(self.config.agentflow.router.agent_client_keepalive_seconds)
         # Per-request generation + shared bounded control client, both gated by a
         # semaphore -> each pool's C~=1 so httpcore's O(C^2) _assign stays cheap.
         self._generate_sem = asyncio.Semaphore(self._max_connections)
@@ -126,7 +153,42 @@ class AgentFlow:
         self._run_timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         self._init_tokenizer()
         self._init_router()
+        self._init_agent_worker_pool()
         logger.info("[init] AgentFlow ready")
+
+    def _init_agent_worker_pool(self) -> None:
+        """Create the out-of-process agent pool when agentflow.agent_workers > 0."""
+        num_workers = int(self.config.agentflow.agent_workers)
+        self.agent_worker_pool: AgentWorkerPool | None = None
+        if num_workers <= 0:
+            return
+        # Single-turn rollout never enters an agent loop, so the pool would sit idle.
+        if all(
+            get_rollout_mode(ds_cfg) == _ROLLOUT_SINGLE_TURN
+            for ds_cfg in self.ds_configs.values()
+        ):
+            logger.info("[init] agent worker pool skipped: all data sources are single-turn")
+            return
+        # A sandbox the agent creates itself is only known to the worker, so a cancelled
+        # attempt cannot hand its id back for partial resume. Sources whose reward owns
+        # sandbox setup (prepare_sandbox) are created by the driver and unaffected.
+        if self.partial_rollout_enabled:
+            for ds_index, ds_cfg in self.ds_configs.items():
+                if get_rollout_mode(ds_cfg) == _ROLLOUT_SINGLE_TURN:
+                    continue
+                if self.ds_sandbox_clients.get(ds_index) is None:
+                    continue
+                if getattr(self.ds_reward_fns.get(ds_index), "prepare_sandbox", None) is None:
+                    raise ValueError(
+                        f"agentflow.agent_workers>0 with rollout.partial requires "
+                        f"data_sources[{ds_index}].reward to provide prepare_sandbox, so the "
+                        "driver owns the sandbox and can reuse it after an abort"
+                    )
+        self.agent_worker_pool = AgentWorkerPool(
+            ds_configs=self.ds_configs,
+            num_workers=num_workers,
+            max_concurrency=int(self.config.agentflow.agent_worker_max_concurrency),
+        )
 
     def _init_tokenizer(self) -> None:
         """Initialize tokenizer from config."""
@@ -215,34 +277,26 @@ class AgentFlow:
         logger.info("[init] router ready at %s", self.router_url)
 
     def _init_per_datasource(self) -> None:
-        """Initialize agent classes and reward functions for each data source unit."""
+        """Initialize agent classes, reward functions and sandbox clients per data source."""
 
         for idx, ds_cfg in enumerate(self.config.data_sources):
             self.ds_configs[idx] = ds_cfg
-            rollout_mode = get_rollout_mode(ds_cfg)
+            context = build_data_source_context(ds_cfg)
+            sandbox_client = context.sandbox_client
+            self.ds_sandbox_clients[idx] = sandbox_client
+            self.ds_agent_classes[idx] = context.agent_class
+            self.ds_reward_fns[idx] = context.reward_fn
 
-            sandbox_config = dict(ds_cfg.sandbox)
-            max_concurrency = int(sandbox_config.pop("max_concurrency"))
-            self.ds_sandbox_clients[idx] = create_sandbox_client(sandbox_config)
-            if self.ds_sandbox_clients[idx] is not None and max_concurrency > 0:
+            max_concurrency = int(ds_cfg.sandbox.max_concurrency)
+            if sandbox_client is not None and max_concurrency > 0:
                 self._ds_sandbox_sems[idx] = asyncio.Semaphore(max_concurrency)
                 logger.info("[init] ds[%d] sandbox max_concurrency=%d", idx, max_concurrency)
-
-            # Agent
-            if rollout_mode == _ROLLOUT_SINGLE_TURN:
-                self.ds_agent_classes[idx] = None
-            else:
-                agent_name = ds_cfg.agent.name
-                if not agent_name:
-                    raise ValueError(f"data_sources[{idx}].agent.name is required for multi_turn mode")
-                self.ds_agent_classes[idx] = get_agent_class(agent_name)
-                logger.info("[init] ds[%d] agent=%s", idx, agent_name)
-
-            # Reward
-            reward_fn = create_reward_fn(ds_cfg.reward)
-            self.ds_reward_fns[idx] = reward_fn
-            if reward_fn:
-                logger.info("[init] ds[%d] reward_fn=%s", idx, reward_fn.__class__.__name__)
+            if sandbox_client is not None:
+                logger.info("[init] ds[%d] sandboxes are labelled %s", idx, RUN_LABEL)
+            if context.agent_class is not None:
+                logger.info("[init] ds[%d] agent=%s", idx, context.agent_cfg["name"])
+            if context.reward_fn:
+                logger.info("[init] ds[%d] reward_fn=%s", idx, context.reward_fn.__class__.__name__)
             else:
                 logger.info("[init] ds[%d] no reward_fn configured", idx)
 
@@ -376,6 +430,27 @@ class AgentFlow:
         self.trajectory_store.clear()
         await self._resources.aclose()
 
+    def delete_all_sandboxes(self, timeout_seconds: float) -> None:
+        """Stop creating sandboxes and delete every one this run created.
+
+        Every process labels its sandboxes with the driver's run id, so one
+        label-scoped sweep covers the driver and every agent worker -- including a
+        worker that died earlier. Workers are killed first: once they are gone,
+        nothing can create a sandbox after the sweep. Synchronous: it runs once, on
+        the way out of the process.
+        """
+        if self._sandboxes_deleted:
+            logger.info("Sandboxes already deleted; skipping the second sweep.")
+            return
+        self._sandboxes_deleted = True
+        if self.agent_worker_pool is not None:
+            self.agent_worker_pool.shutdown()
+        clients = [client for client in self.ds_sandbox_clients.values() if client is not None]
+        if not clients:
+            logger.info("No sandboxes to delete.")
+            return
+        close_and_delete_all(clients, timeout_seconds)
+
     # -------------------------------------------------------------------------
     # Trajectory execution
     # -------------------------------------------------------------------------
@@ -502,28 +577,51 @@ class AgentFlow:
         sandbox_context = self._sandbox_contexts.get(traj.trajectory_id, {})
         resume = sandbox_id is not None
         agent = None
+        result_sandbox_id = sandbox_id
         keep_sandbox = False
         try:
             prepare_sandbox = getattr(reward_fn, "prepare_sandbox", None)
             if prepare_sandbox is not None and sandbox_id is None:
                 sandbox_id, sandbox_context = await setup_sandbox(
                     sandbox_client, traj.metadata, prepare_sandbox)
+                result_sandbox_id = sandbox_id
 
-            agent = agent_class(
-                router_url=f"{self.router_url}/{traj.trajectory_id}/{attempt_id}",
-                max_response_len_per_trajectory=max_response_len_per_trajectory,
-                **agent_cfg,
-                reward_fn=reward_fn,
-                sandbox_client=sandbox_client,
-                sandbox_id=sandbox_id,
-            )
-            reward = await agent.run_trajectory({
+            payload = {
                 "prompt": copy.deepcopy(_active_chat(traj)),
                 "initial_prompt": copy.deepcopy(traj.prompt),
                 "label": copy.deepcopy(traj.label),
                 "metadata": {**copy.deepcopy(traj.metadata), **sandbox_context},
                 "resume": resume,
-            })
+            }
+            # Agent constructor kwargs decided per attempt. Both the in-process path and
+            # the worker path build the agent from this one dict.
+            agent_kwargs = {
+                "router_url": f"{self.router_url}/{traj.trajectory_id}/{attempt_id}",
+                "max_response_len_per_trajectory": max_response_len_per_trajectory,
+                "http_keepalive_seconds": self._agent_client_keepalive_seconds,
+            }
+            if self.agent_worker_pool is None:
+                agent = agent_class(
+                    **agent_kwargs,
+                    **agent_cfg,
+                    reward_fn=reward_fn,
+                    sandbox_client=sandbox_client,
+                    sandbox_id=sandbox_id,
+                )
+                reward = await agent.run_trajectory(payload)
+            else:
+                result = await self.agent_worker_pool.run_attempt(AttemptRequest(
+                    ds_index=ds_index,
+                    trajectory_id=traj.trajectory_id,
+                    attempt_id=attempt_id,
+                    payload=payload,
+                    agent_kwargs=agent_kwargs,
+                    sandbox_id=sandbox_id,
+                ))
+                result_sandbox_id = result.sandbox_id or sandbox_id
+                if result.error:
+                    raise RuntimeError(result.error)
+                reward = result.reward
 
             attempts = self.trajectory_store.get(
                 [traj.trajectory_id], attempt_id=attempt_id).get(traj.trajectory_id) or []
@@ -550,9 +648,9 @@ class AgentFlow:
                     await agent.close()
             finally:
                 if agent is not None:
-                    sandbox_id = agent.sandbox_id
-                if sandbox_id is not None:
-                    self._sandbox_ids[traj.trajectory_id] = sandbox_id
+                    result_sandbox_id = agent.sandbox_id
+                if result_sandbox_id is not None:
+                    self._sandbox_ids[traj.trajectory_id] = result_sandbox_id
                     self._sandbox_contexts[traj.trajectory_id] = sandbox_context
                 if not keep_sandbox:
                     await self._release_sandbox(traj.trajectory_id)

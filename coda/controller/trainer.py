@@ -5,6 +5,8 @@ import ray
 import hydra
 import os
 import logging
+import signal
+import sys
 import torch
 from enum import Enum
 from omegaconf import DictConfig, OmegaConf
@@ -658,10 +660,35 @@ class Trainer:
             return
         ray.get(self.train_manager.async_save_model(None))
 
+    def delete_all_sandboxes(self) -> None:
+        """Delete every live sandbox before the process exits; never raises."""
+        if self.rollout_sampler is None:
+            return
+        try:
+            self.rollout_sampler.agentflow.delete_all_sandboxes(
+                float(self.config.agentflow.sandbox_cleanup_timeout_seconds))
+        except Exception:
+            logger.exception("[shutdown] sandbox cleanup failed")
+
+
+def _extend_sigterm_grace(seconds: float) -> None:
+    """Give shutdown `seconds` before SIGTERM turns into SIGABRT.
+
+    Ray's failure-signal handler arms a 3s alarm on SIGTERM and the process is
+    aborted when it fires -- less than deleting a few hundred sandboxes takes.
+    Re-arming the alarm keeps that watchdog, with a budget cleanup can live with.
+    """
+    def handler(signum, frame) -> None:
+        signal.alarm(int(seconds))
+        sys.exit(signum)  # what ray.init's own SIGTERM handler does
+
+    signal.signal(signal.SIGTERM, handler)
+
+
 @hydra.main(config_path="../../conf", config_name=None, version_base=None)
 def main(config: Optional[DictConfig] = None) -> None:
     """main entry point."""
-    assert len(config) > 0, "config is none, spicify the config file with --config-name=xxx"
+    assert len(config) > 0, "config is none, specify the config file with --config-name=xxx"
     OmegaConf.set_struct(config, False)
     OmegaConf.resolve(config)
     normalize_data_sources(config)
@@ -681,19 +708,30 @@ def main(config: Optional[DictConfig] = None) -> None:
 
     if not ray.is_initialized():
         ray.init(log_to_driver=True)
+    _extend_sigterm_grace(float(config.agentflow.sandbox_cleanup_timeout_seconds) + 30.0)
 
     trainer = Trainer(config)
 
     mode_str = config.run_mode
     mode = Mode(mode_str)
-    if mode == Mode.TRAIN_ONLY:
-        asyncio.run(trainer.train_only_loop())
-    elif mode == Mode.ROLLOUT_ONLY:
-        asyncio.run(trainer.rollout_only_loop())
-    elif mode == Mode.SFT:
-        asyncio.run(trainer.sft_loop())
-    else:
-        asyncio.run(trainer.train_loop())
+
+    async def run() -> None:
+        try:
+            if mode == Mode.TRAIN_ONLY:
+                await trainer.train_only_loop()
+            elif mode == Mode.ROLLOUT_ONLY:
+                await trainer.rollout_only_loop()
+            elif mode == Mode.SFT:
+                await trainer.sft_loop()
+            else:
+                await trainer.train_loop()
+        finally:
+            # Normal end, crash, SIGTERM, or SIGINT.
+            # Keep cleanup inside the coroutine so it runs before asyncio.run
+            # joins executor threads that may still be waiting for sandbox creation.
+            trainer.delete_all_sandboxes()
+
+    asyncio.run(run())
 
 if __name__ == "__main__":
     main()

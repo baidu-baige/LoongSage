@@ -64,17 +64,15 @@ def test_timed_out_command_is_reported_to_the_model():
 
 
 def test_outer_timeout_with_partial_output_still_reports_timeout(monkeypatch):
-    """Regression: bytes stdout from TimeoutExpired used to raise TypeError and hide the reason."""
-    import subprocess
-
+    """Regression: an outer timeout used to lose the partial output and its reason."""
     from coda.agentflow.agent.swe.mini_swe_agent import CodaSandboxEnvironment
-    from coda.agentflow.sandbox.docker_sandbox import DockerSandboxClient
+    from coda.agentflow.sandbox import docker_sandbox
+    from coda.agentflow.sandbox.base import CommandResult
 
-    def raise_timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd="exec", timeout=1, output=b"partial\n")
-
-    monkeypatch.setattr(subprocess, "run", raise_timeout)
-    client = DockerSandboxClient.from_config({"command_exec_timeout_seconds": 1})
+    monkeypatch.setattr(
+        docker_sandbox, "run_interruptible", lambda *a, **k: CommandResult("partial\n", "", -9, True)
+    )
+    client = docker_sandbox.DockerSandboxClient.from_config({"command_exec_timeout_seconds": 1})
     env = CodaSandboxEnvironment(lambda command, **kwargs: client.execute("sandbox-1", command, **kwargs))
 
     output = env.execute("sleep 999")
@@ -113,3 +111,205 @@ def test_timeout_renders_as_exception_tag_in_the_observation():
     rendered = jinja2.Template(_SWEBENCH_CONFIG["model"]["observation_template"]).render(output=output)
 
     assert "<exception>Command timed out after 600s</exception>" in rendered
+
+
+# ---------------------------------------------------------------------------
+# HTTP client pooling: agent -> router calls must reuse one connection pool
+# ---------------------------------------------------------------------------
+
+
+def _model(api_base: str):
+    from coda.agentflow.agent.swe.mini_swe_agent import CodaLitellmModel
+
+    model = CodaLitellmModel(
+        model_name="openai/default",
+        cost_tracking="ignore_errors",
+        model_kwargs={"api_base": api_base, "api_key": "not-needed", "timeout": 30, "num_retries": 0},
+    )
+    model.http_keepalive_seconds = 10  # SWEAgent sets this from agentflow.router.agent_client_keepalive_seconds
+    return model
+
+
+def test_query_reuses_one_openai_client(monkeypatch):
+    seen = []
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: seen.append(kwargs) or "ok")
+    model = _model("http://127.0.0.1:1/traj0/0/v1")
+    model._query([{"role": "user", "content": "hi"}])
+    model._query([{"role": "user", "content": "hi"}])
+    assert len(seen) == 2
+    assert seen[0]["client"] is seen[1]["client"]
+    assert seen[0]["timeout"] == 30
+
+
+def test_models_share_http_pool_with_own_base_url(monkeypatch):
+    seen = []
+    monkeypatch.setattr(litellm, "completion", lambda **kwargs: seen.append(kwargs["client"]))
+    _model("http://127.0.0.1:1/traj0/0/v1")._query([])
+    _model("http://127.0.0.1:1/traj1/0/v1")._query([])
+    a, b = seen
+    assert a is not b
+    assert a._client is b._client
+    assert str(a.base_url) == "http://127.0.0.1:1/traj0/0/v1/"
+    assert str(b.base_url) == "http://127.0.0.1:1/traj1/0/v1/"
+    assert a.max_retries == 0
+
+
+def test_query_end_to_end_skips_litellm_client_creation(monkeypatch):
+    """A real completion goes through the passed client, never litellm's per-call http client."""
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from litellm.llms.openai.openai import OpenAIChatCompletion
+
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            paths.append(self.path)
+            body = json.dumps({
+                "id": "x", "object": "chat.completion", "created": 0, "model": "default",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                             "message": {"role": "assistant", "content": "pong"}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    def fail(*args, **kwargs):
+        raise AssertionError("litellm built its own http client")
+
+    monkeypatch.setattr(OpenAIChatCompletion, "_get_sync_http_client", staticmethod(fail))
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        model = _model(f"http://127.0.0.1:{server.server_address[1]}/traj0/0/v1")
+        for _ in range(2):
+            response = model._query([{"role": "user", "content": "ping"}])
+            assert response.choices[0].message.content == "pong"
+    finally:
+        server.shutdown()
+    assert paths == ["/traj0/0/v1/chat/completions"] * 2
+
+
+# ---------------------------------------------------------------------------
+# Cancellation: a cancelled attempt must stop its agent thread promptly
+# ---------------------------------------------------------------------------
+
+
+def _cancel_event(set_: bool = False):
+    import threading
+
+    event = threading.Event()
+    if set_:
+        event.set()
+    return event
+
+
+def test_env_stops_before_running_a_command_once_cancelled():
+    from coda.agentflow.agent.swe.mini_swe_agent import CodaSandboxEnvironment
+    from coda.agentflow.sandbox import ExecutionCancelled
+
+    executed = []
+    env = CodaSandboxEnvironment(
+        lambda *a, **k: executed.append(a), cancel_event=_cancel_event(set_=True)
+    )
+
+    with pytest.raises(ExecutionCancelled):
+        env.execute("ls")
+
+    assert executed == []
+
+
+def test_env_propagates_a_killed_command_as_execution_cancelled():
+    from coda.agentflow.agent.swe.mini_swe_agent import CodaSandboxEnvironment
+    from coda.agentflow.sandbox import ExecutionCancelled
+
+    def killed(*args, **kwargs):
+        raise ExecutionCancelled("cancelled")
+
+    env = CodaSandboxEnvironment(killed, cancel_event=_cancel_event())
+
+    with pytest.raises(ExecutionCancelled):
+        env.execute("sleep 999")
+
+
+def test_env_forwards_the_cancel_event_to_the_sandbox_client():
+    from coda.agentflow.agent.swe.mini_swe_agent import CodaSandboxEnvironment
+
+    seen = {}
+    env = CodaSandboxEnvironment(
+        lambda command, **kwargs: seen.update(kwargs) or {"stdout": "", "stderr": ""},
+        cancel_event=_cancel_event(),
+    )
+
+    env.execute("ls")
+
+    assert seen["cancel_event"] is env._cancel_event
+
+
+def test_agent_loop_stops_at_its_checkpoint_once_cancelled():
+    from unittest.mock import MagicMock
+
+    from coda.agentflow.agent.swe.mini_swe_agent import FormatErrorLimitedAgent
+    from coda.agentflow.sandbox import ExecutionCancelled
+
+    agent = FormatErrorLimitedAgent(
+        MagicMock(), MagicMock(),
+        system_template="", instance_template="", step_limit=1,
+        cancel_event=_cancel_event(set_=True),
+    )
+
+    with pytest.raises(ExecutionCancelled):
+        agent.run(messages=[])
+
+
+async def test_cancelled_trajectory_waits_for_its_agent_thread(monkeypatch):
+    """Cancel must not return before the thread stops, or a worker stays pinned."""
+    import asyncio
+    import threading
+    import time
+    from unittest.mock import MagicMock
+
+    from coda.agentflow.agent.swe import mini_swe_agent as mod
+
+    started, finished = threading.Event(), threading.Event()
+
+    class BlockingAgent:
+        def __init__(self, *args, cancel_event=None, **kwargs):
+            self.cancel_event = cancel_event
+            self.messages = []
+
+        def run(self, task="", messages=None):
+            started.set()
+            self.cancel_event.wait(30)  # stands in for one in-flight model call
+            time.sleep(0.2)             # make an unawaited thread observably late
+            finished.set()
+            raise mod.ExecutionCancelled()
+
+    monkeypatch.setattr(mod, "FormatErrorLimitedAgent", BlockingAgent)
+    monkeypatch.setattr("minisweagent.models.get_model", lambda config: MagicMock())
+
+    agent = mod.SWEAgent(
+        router_url="http://router",
+        http_keepalive_seconds=10,
+        reward_fn=MagicMock(),
+        sandbox_client=MagicMock(),
+        sandbox_id="sandbox-1",
+    )
+    task = asyncio.create_task(agent.run_trajectory({"prompt": "fix it", "metadata": {}}))
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert finished.is_set()

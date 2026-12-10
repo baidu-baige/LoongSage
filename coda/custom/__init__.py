@@ -15,9 +15,10 @@ Sub-packages work too, so a larger extension can keep its own directory.
 Registries are per-process, so this package is imported once per process that
 resolves names from a registry: the training entry point (``coda.controller.trainer``)
 for the driver-side registries (reward, agent, sandbox, sliding window, data
-filter), and the ``TrainWorker`` / ``TeacherWorker`` base constructors for the
-algorithm-side registries (advantage, policy loss, KL policy) that are looked up
-inside Ray actors.
+filter), the ``TrainWorker`` / ``TeacherWorker`` base constructors for the
+algorithm-side registries (advantage, policy loss, KL policy), and the
+``AgentWorker`` constructor, which resolves agent, reward and sandbox names in its
+own Ray actor.
 
 Import ordering: this package must only ever be imported from an entry point,
 never from a framework module that a custom module might import back, otherwise

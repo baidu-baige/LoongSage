@@ -4,13 +4,14 @@ import asyncio
 import tempfile
 import os
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch, call
 
 import httpx
 import pytest
 from omegaconf import OmegaConf
 
-from coda.agentflow.agent_flow import AgentFlow
+from coda.agentflow.agent_flow import AgentFlow, check_keepalive_config
 from coda.agentflow.trajectory_store import FloatSeq, Trajectory, TrajectoryStatus, Segment, Triplet, TrajectoryStore
 from coda.agentflow.utils import CONTEXT_LENGTH_EXCEEDED
 from coda.reward.reward import Reward
@@ -33,6 +34,13 @@ def _make_config(rollout_mode: str = "single_turn", retry_limit: int = 1) -> Mag
     cfg.agentflow.router.proxy_timeout_seconds = 30
     cfg.agentflow.router.max_connections = 100
     cfg.agentflow.router.abort_timeout_seconds = 600
+    cfg.agentflow.router.agent_server_keepalive_seconds = 30
+    cfg.agentflow.router.agent_client_keepalive_seconds = 10
+    cfg.agentflow.router.rollout_client_keepalive_seconds = 10
+    cfg.rollout.env_vars.SGLANG_TIMEOUT_KEEP_ALIVE = "30"
+    # Keep agents in the driver process. Left unset, a MagicMock attribute would read
+    # as a worker count and start Ray actors.
+    cfg.agentflow.agent_workers = 0
     cfg.agentflow.agent.name = "dummy_agent" if rollout_mode == "multi_turn" else ""
     cfg.agentflow.tokenizer = MagicMock()
     cfg.agentflow.dump_trajectory_path = ""
@@ -70,8 +78,8 @@ def _make_agent_flow(rollout_mode: str = "single_turn", retry_limit: int = 1,
 
     with (
         patch("coda.agentflow.agent_flow.create_tokenizer_manager") as mock_tok,
-        patch("coda.agentflow.agent_flow.create_reward_fn", return_value=reward_fn),
-        patch("coda.agentflow.agent_flow.get_agent_class", return_value=MagicMock()),
+        patch("coda.agentflow.agent_worker.create_reward_fn", return_value=reward_fn),
+        patch("coda.agentflow.agent_worker.get_agent_class", return_value=MagicMock()),
         patch("coda.agentflow.router.router.Router") as mock_router_cls,
     ):
         mock_tok_inst = MagicMock()
@@ -111,33 +119,15 @@ def _patch_generation_client(af, post=None):
 # ---------------------------------------------------------------------------
 
 class TestInit:
-    def test_missing_agent_name_in_multi_turn_raises(self):
-        """multi_turn mode without agent.name should raise ValueError."""
-        # Force get_rollout_mode to return multi_turn (via ds.get("agent",{}).get("name"))
-        # but leave ds.agent.name empty — impl raises when it re-checks agent.name.
-        cfg = _make_config(rollout_mode="single_turn")
-        # Manually construct a ds where the dict path returns a truthy name but attr is empty.
-        # Simpler path: assert ValueError propagates from _init_per_datasource by patching
-        # get_rollout_mode to return multi_turn.
-        with (
-            patch("coda.agentflow.agent_flow.create_tokenizer_manager") as mock_tok,
-            patch("coda.agentflow.agent_flow.create_reward_fn", return_value=None),
-            patch("coda.agentflow.agent_flow.get_agent_class", return_value=MagicMock()),
-            patch("coda.agentflow.agent_flow.get_rollout_mode", return_value="multi_turn"),
-            patch("coda.agentflow.router.router.Router"),
-        ):
-            mock_tok_inst = MagicMock()
-            mock_tok_inst.tokenizer.__class__.__name__ = "FakeTok"
-            mock_tok_inst.mode = "sync"
-            mock_tok_inst.num_workers = 1
-            mock_tok.return_value = mock_tok_inst
-            with pytest.raises(ValueError, match="agent.name is required"):
-                AgentFlow(cfg)
-
     def test_multi_turn_initializes_agent_class(self):
         """multi_turn mode should call get_agent_class and store it per data source."""
         af = _make_agent_flow(rollout_mode="multi_turn")
         assert af.ds_agent_classes[0] is not None
+
+    def test_single_turn_has_no_agent_class(self):
+        """Single-turn data sources have no agent, so the agent class stays None."""
+        af = _make_agent_flow(rollout_mode="single_turn")
+        assert af.ds_agent_classes[0] is None
 
     def test_reward_fn_stored_when_configured(self):
         """If create_reward_fn returns a non-None value, it should be stored per data source."""
@@ -156,9 +146,9 @@ class TestInit:
 
         with (
             patch("coda.agentflow.agent_flow.create_tokenizer_manager") as mock_tok,
-            patch("coda.agentflow.agent_flow.create_reward_fn", return_value=None),
-            patch("coda.agentflow.agent_flow.get_agent_class", return_value=MagicMock()),
-            patch("coda.agentflow.agent_flow.create_sandbox_client", side_effect=[first, second, None]) as create,
+            patch("coda.agentflow.agent_worker.create_reward_fn", return_value=None),
+            patch("coda.agentflow.agent_worker.get_agent_class", return_value=MagicMock()),
+            patch("coda.agentflow.agent_worker.create_sandbox_client", side_effect=[first, second, None]) as create,
             patch("coda.agentflow.router.router.Router"),
         ):
             mock_tok.return_value = MagicMock(mode="sync", num_workers=1)
@@ -1164,6 +1154,80 @@ class TestExecuteMultiTurn:
         af._ds_sandbox_sems[0] = asyncio.Semaphore(1)
         assert await self._run_two_blocking_attempts(af, traj) == 1
 
+    def _stub_pool(self, af, result):
+        """Replace the worker pool with a stub recording the request it received."""
+        from coda.agentflow.agent_worker import AttemptRequest
+
+        requests = []
+
+        async def run_attempt(request: AttemptRequest):
+            requests.append(request)
+            return result
+
+        af.agent_worker_pool = SimpleNamespace(run_attempt=run_attempt)
+        af.ds_agent_classes[0] = MagicMock(side_effect=AssertionError("agent built in driver"))
+        return requests
+
+    @pytest.mark.asyncio
+    async def test_worker_pool_result_is_used_without_building_agent(self):
+        from coda.agentflow.agent_worker import AttemptResult
+
+        af, traj = self._setup()
+        completed = traj.model_copy(deep=True)
+        completed.rollout_log_probs = [-0.1]
+        completed.segments = [Segment(trainable=True)]
+        af.trajectory_store.add(traj.trajectory_id, completed)
+        reward = Reward(final_reward=1.0, is_valid=True)
+        requests = self._stub_pool(af, AttemptResult(reward=reward, sandbox_id="sandbox-9"))
+
+        assert await af._execute_multi_turn(traj, 0) is reward
+        assert len(requests) == 1
+        assert requests[0].agent_kwargs["router_url"].endswith(f"/{traj.trajectory_id}/0")
+        assert requests[0].payload["prompt"] == traj.prompt
+        # The worker's sandbox id is what gets released by the driver.
+        af.ds_sandbox_clients[0].delete.assert_called_once_with("sandbox-9")
+
+    @pytest.mark.asyncio
+    async def test_worker_error_is_reraised_as_runtime_error(self):
+        from coda.agentflow.agent_worker import AttemptResult
+
+        af, traj = self._setup()
+        self._stub_pool(af, AttemptResult(error="ValueError: boom"))
+
+        with pytest.raises(RuntimeError, match="ValueError: boom"):
+            await af._execute_multi_turn(traj, 0)
+
+    @pytest.mark.asyncio
+    async def test_worker_and_in_process_agents_get_the_same_per_attempt_kwargs(self):
+        """Both paths build the agent from one dict, so a new constructor argument the
+        driver adds reaches agents built in a worker too."""
+        from coda.agentflow.agent_worker import AttemptResult
+
+        af, traj = self._setup()
+        self._agent_completing(af, traj, Reward(final_reward=1.0, is_valid=True))
+        await af._execute_multi_turn(traj, 0)
+        in_process = af.ds_agent_classes[0].call_args.kwargs
+
+        requests = self._stub_pool(af, AttemptResult(reward=Reward(final_reward=1.0, is_valid=True)))
+        await af._execute_multi_turn(traj, 0)
+
+        # Everything the driver passes in-process, except what the worker rebuilds itself.
+        worker_built = {"reward_fn", "sandbox_client", "sandbox_id", *af.ds_configs[0].agent}
+        per_attempt = {k: v for k, v in in_process.items() if k not in worker_built}
+        assert requests[0].agent_kwargs == per_attempt
+
+    @pytest.mark.asyncio
+    async def test_worker_pool_error_is_raised_for_retry(self):
+        from coda.agentflow.agent_worker import AttemptResult
+
+        af, traj = self._setup()
+        af.trajectory_store.add(traj.trajectory_id, traj)
+        self._stub_pool(af, AttemptResult(sandbox_id="sandbox-9", error="ValueError: boom"))
+
+        with pytest.raises(RuntimeError, match="boom"):
+            await af._execute_multi_turn(traj, 0)
+        af.ds_sandbox_clients[0].delete.assert_called_once_with("sandbox-9")
+
     @pytest.mark.asyncio
     async def test_no_max_concurrency_is_unbounded(self):
         af, traj = self._setup()
@@ -1203,9 +1267,9 @@ class TestExecuteMultiTurn:
         af.ds_configs, af.ds_sandbox_clients, af._ds_sandbox_sems = {}, {}, {}
         af.ds_agent_classes, af.ds_reward_fns = {}, {}
         with (
-            patch("coda.agentflow.agent_flow.create_sandbox_client", return_value=client) as create,
-            patch("coda.agentflow.agent_flow.get_agent_class", return_value=MagicMock()),
-            patch("coda.agentflow.agent_flow.create_reward_fn", return_value=None),
+            patch("coda.agentflow.agent_worker.create_sandbox_client", return_value=client) as create,
+            patch("coda.agentflow.agent_worker.get_agent_class", return_value=MagicMock()),
+            patch("coda.agentflow.agent_worker.create_reward_fn", return_value=None),
         ):
             af._init_per_datasource()
         sem = af._ds_sandbox_sems.get(0)
@@ -1604,3 +1668,88 @@ class TestExecuteSingleTurn:
             body = client.post.call_args.kwargs["json"]
 
         assert body["messages"] == [{"role": "user", "content": "mainline"}]
+
+
+# ---------------------------------------------------------------------------
+# check_keepalive_config
+# ---------------------------------------------------------------------------
+
+def _keepalive_config(agent_server=30, agent_client=10, rollout_client=10, sglang="30"):
+    return OmegaConf.create({
+        "agentflow": {"router": {
+            "agent_server_keepalive_seconds": agent_server,
+            "agent_client_keepalive_seconds": agent_client,
+            "rollout_client_keepalive_seconds": rollout_client,
+        }},
+        "rollout": {"env_vars": {"SGLANG_TIMEOUT_KEEP_ALIVE": sglang}},
+    })
+
+
+def test_keepalive_defaults_pass():
+    check_keepalive_config(OmegaConf.load(
+        os.path.join(os.path.dirname(__file__), "../../../conf/default.yaml")))
+
+
+@pytest.mark.parametrize("kwargs, key", [
+    ({"agent_server": 15}, "agent_client_keepalive_seconds"),  # agent -> router margin 5s
+    ({"agent_client": 30}, "agent_client_keepalive_seconds"),  # client not below server
+    ({"sglang": "15"}, "rollout_client_keepalive_seconds"),  # router -> SGLang margin 5s
+])
+def test_keepalive_margin_too_small_rejected(kwargs, key):
+    with pytest.raises(ValueError, match=key):
+        check_keepalive_config(_keepalive_config(**kwargs))
+
+
+# ---------------------------------------------------------------------------
+# delete_all_sandboxes (exit-time cleanup)
+# ---------------------------------------------------------------------------
+
+def test_delete_all_sandboxes_covers_every_data_source_client():
+    clients = {0: MagicMock(), 1: None, 2: MagicMock()}
+
+    with patch("coda.agentflow.agent_flow.close_and_delete_all") as cleanup:
+        AgentFlow.delete_all_sandboxes(
+            MagicMock(
+                ds_sandbox_clients=clients, agent_worker_pool=None, _sandboxes_deleted=False
+            ),
+            timeout_seconds=7,
+        )
+
+    cleanup.assert_called_once_with([clients[0], clients[2]], 7)
+
+
+def test_delete_all_sandboxes_kills_workers_before_sweeping():
+    """A live worker could otherwise create a sandbox after the label-scoped sweep."""
+    from types import SimpleNamespace
+
+    order = []
+    pool = MagicMock()
+    pool.shutdown.side_effect = lambda: order.append("workers")
+    flow = SimpleNamespace(
+        ds_sandbox_clients={0: MagicMock()}, agent_worker_pool=pool, _sandboxes_deleted=False
+    )
+
+    with patch(
+        "coda.agentflow.agent_flow.close_and_delete_all",
+        side_effect=lambda clients, timeout: order.append("driver"),
+    ):
+        AgentFlow.delete_all_sandboxes(flow, timeout_seconds=5)
+
+    assert order == ["workers", "driver"]
+
+
+def test_delete_all_sandboxes_runs_only_once():
+    """The signal handler and main()'s finally both call it; the sweep must not repeat."""
+    from types import SimpleNamespace
+
+    pool = MagicMock()
+    flow = SimpleNamespace(
+        ds_sandbox_clients={0: MagicMock()}, agent_worker_pool=pool, _sandboxes_deleted=False
+    )
+
+    with patch("coda.agentflow.agent_flow.close_and_delete_all") as cleanup:
+        AgentFlow.delete_all_sandboxes(flow, timeout_seconds=5)
+        AgentFlow.delete_all_sandboxes(flow, timeout_seconds=5)
+
+    cleanup.assert_called_once()
+    pool.shutdown.assert_called_once()

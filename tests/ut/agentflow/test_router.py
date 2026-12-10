@@ -3,9 +3,12 @@
 import asyncio
 import importlib.util
 import json
+import threading
+from collections import Counter
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import httpx
 import pytest
 from fastapi import status
@@ -69,6 +72,14 @@ def finish_one(
     router._finish_slot({worker_type: chosen})
 
 
+def register(
+    router: Router, worker_url: str, in_flight: int = 0, worker_type: str = WORKER_TYPE_REGULAR
+) -> None:
+    """Register a single-DP-group worker with ``in_flight`` requests, as /add_worker would."""
+    router.worker_dp_size.setdefault(worker_type, {})[worker_url] = 1
+    router.slot_request_counts.setdefault(worker_type, {})[slot(worker_url)] = in_flight
+
+
 def make_store(*specs: tuple[str, int]) -> TrajectoryStore:
     """Create a TrajectoryStore pre-populated with minimal trajectories."""
     store = TrajectoryStore()
@@ -89,6 +100,8 @@ ROUTER_BASE_CONFIG = {
     "accumulate_reasoning": False,
     "rollout_worker_load_threshold": {"regular": 4},
     "max_connections": 512,
+    "agent_server_keepalive_seconds": 30,
+    "rollout_client_keepalive_seconds": 10,
     "middleware": {},
 }
 
@@ -163,23 +176,27 @@ def make_proxy_router(trajectory_store: TrajectoryStore | None = None) -> Router
 async def proxy_client(router: Router, *, upstream_body: dict, **request_kwargs):
     """Yield ``(asgi_client, generate_request_mock)`` for proxy forwarding tests.
 
-    ``Router.proxy`` builds a throwaway ``httpx.AsyncClient`` per forward, so the
-    seam for tests is the constructor rather than a router attribute. The ASGI
-    test client is created *before* the patch goes live, so it keeps the real
-    httpx implementation and only the proxy's client is mocked.
+    Replaces the router's pooled aiohttp session. The mock is called with
+    ``method``/``url``/``headers``/``content`` and returns a response exposing
+    ``status_code``, ``headers`` and ``aread()``. The real aiohttp transport is
+    covered by ``TestAiohttpUpstream``.
 
     Args:
         router: The router under test.
         upstream_body: Body injected as ``request.state.upstream_body``.
-        request_kwargs: Forwarded to the ``AsyncMock`` standing in for
-            ``AsyncClient.request`` (e.g. ``return_value`` or ``side_effect``).
+        request_kwargs: Forwarded to the ``AsyncMock`` standing in for the
+            upstream request (e.g. ``return_value`` or ``side_effect``).
     """
+    request_mock = AsyncMock(**request_kwargs)
+
+    @asynccontextmanager
+    async def fake_request(method, url, *, headers, data):
+        resp = await request_mock(method=method, url=url, headers=headers, content=data)
+        yield MagicMock(read=resp.aread, status=resp.status_code, headers=resp.headers)
+
+    session = MagicMock(request=fake_request)
     async with make_client(router, upstream_body=upstream_body) as client:
-        request_mock = AsyncMock(**request_kwargs)
-        generate_client = MagicMock()
-        generate_client.request = request_mock
-        generate_client.aclose = AsyncMock()
-        with patch.object(httpx, "AsyncClient", return_value=generate_client):
+        with patch.object(router, "_get_generate_session", return_value=session):
             yield client, request_mock
 
 
@@ -189,7 +206,7 @@ async def proxy_client(router: Router, *, upstream_body: dict, **request_kwargs)
 
 
 class TestWorkerManagement:
-    """Tests for add/exclude/include worker management endpoints."""
+    """Tests for add/remove/list worker management endpoints."""
 
     @pytest.mark.asyncio
     async def test_add_worker(self):
@@ -207,7 +224,7 @@ class TestWorkerManagement:
             "worker_type": "regular",
         }
         assert workers.status_code == status.HTTP_200_OK
-        assert "http://worker1:8888" in workers.json()["active_workers"]
+        assert "http://worker1:8888" in workers.json()["workers"]
         assert workers.json()["worker_meta"]["http://worker1:8888"] == {
             "worker_type": "regular",
             "dp_size": 1,
@@ -239,8 +256,8 @@ class TestWorkerManagement:
         assert result.status_code == 422
 
     @pytest.mark.asyncio
-    async def test_add_worker_duplicate_returns_409(self):
-        """Add worker returns 409 when worker already exists, and deduplicates."""
+    async def test_add_worker_duplicate_replaces(self):
+        """Re-adding a known URL replaces it instead of duplicating it."""
         router = make_router()
         async with make_client(router) as client:
             first = await client.post(
@@ -252,8 +269,23 @@ class TestWorkerManagement:
             workers = await client.get("/list_workers")
 
         assert first.status_code == status.HTTP_200_OK
-        assert second.status_code == status.HTTP_409_CONFLICT
-        assert workers.json()["active_workers"].count("http://worker1:8888") == 1
+        assert second.status_code == status.HTTP_200_OK
+        assert workers.json()["workers"].count("http://worker1:8888") == 1
+
+    @pytest.mark.asyncio
+    async def test_add_worker_after_remove_registers_again(self):
+        """A restarted engine on a removed engine's host:port is routable again."""
+        router = make_router()
+        async with make_client(router) as client:
+            await client.post("/add_worker", json={"worker_url": "http://w1:8888", "dp_size": 2})
+            await client.post("/remove_worker", json={"worker_url": "http://w1:8888"})
+            result = await client.post("/add_worker", json={"worker_url": "http://w1:8888"})
+            workers = await client.get("/list_workers")
+
+        assert result.status_code == status.HTTP_200_OK
+        body = workers.json()
+        assert body["workers"] == ["http://w1:8888"]
+        assert body["slot_load_stats"] == {"http://w1:8888": [0]}
 
     @pytest.mark.asyncio
     async def test_list_workers_empty_on_new_router(self):
@@ -264,126 +296,85 @@ class TestWorkerManagement:
 
         assert workers.status_code == status.HTTP_200_OK
         body = workers.json()
-        assert body["active_workers"] == []
-        assert body["dead_workers"] == []
+        assert body["workers"] == []
+        assert body["load_stats"] == {}
 
     @pytest.mark.asyncio
-    async def test_exclude_worker_moves_to_dead(self):
-        """Exclude worker removes it from active list and adds it to dead list."""
+    async def test_remove_worker_drops_it(self):
+        """Remove worker drops the worker and all its slots from the routing pool."""
         router = make_router()
         async with make_client(router) as client:
-            await client.post("/add_worker", json={"worker_url": "http://worker1:8888"})
-            result = await client.put(
-                "/exclude_worker", json={"worker_url": "http://worker1:8888"}
+            await client.post("/add_worker", json={"worker_url": "http://worker1:8888", "dp_size": 2})
+            await client.post("/add_worker", json={"worker_url": "http://worker2:8888"})
+            result = await client.post(
+                "/remove_worker", json={"worker_url": "http://worker1:8888"}
             )
             workers = await client.get("/list_workers")
 
         assert result.status_code == status.HTTP_200_OK
         assert result.json()["status"] == "success"
-        body = workers.json()
-        assert "http://worker1:8888" not in body["active_workers"]
-        assert "http://worker1:8888" in body["dead_workers"]
+        assert workers.json()["workers"] == ["http://worker2:8888"]
+        assert router._worker_type_of("http://worker1:8888") is None
+        assert list(counts_of(router)) == [slot("http://worker2:8888")]
 
     @pytest.mark.asyncio
-    async def test_exclude_worker_missing_url_returns_422(self):
-        """Exclude worker returns 422 when worker_url is missing (Pydantic validation)."""
+    async def test_remove_worker_missing_url_returns_422(self):
+        """Remove worker returns 422 when worker_url is missing (Pydantic validation)."""
         router = make_router()
         async with make_client(router) as client:
-            result = await client.put("/exclude_worker", json={})
+            result = await client.post("/remove_worker", json={})
 
         assert result.status_code == 422
 
     @pytest.mark.asyncio
-    async def test_exclude_nonexistent_returns_404(self):
-        """Exclude a worker that was never registered returns 404."""
+    async def test_remove_nonexistent_returns_404(self):
+        """Removing a worker that was never registered returns 404."""
         router = make_router()
         async with make_client(router) as client:
-            result = await client.put(
-                "/exclude_worker", json={"worker_url": "http://notexist:8888"}
+            result = await client.post(
+                "/remove_worker", json={"worker_url": "http://notexist:8888"}
             )
 
         assert result.status_code == status.HTTP_404_NOT_FOUND
         assert result.json()["error"] == "Worker not found"
 
     @pytest.mark.asyncio
-    async def test_exclude_already_dead_returns_400(self):
-        """Exclude a worker that is already in the dead pool returns 400."""
+    async def test_remove_twice_returns_404(self):
+        """Removing an already removed worker returns 404, which the callers treat as done."""
         router = make_router()
         async with make_client(router) as client:
             await client.post("/add_worker", json={"worker_url": "http://w1:8888"})
-            _ = await client.put("/exclude_worker", json={"worker_url": "http://w1:8888"})
-            result = await client.put(
-                "/exclude_worker", json={"worker_url": "http://w1:8888"}
-            )
-
-        assert result.status_code == status.HTTP_400_BAD_REQUEST
-        assert result.json()["error"] == "Worker is already excluded"
-
-    @pytest.mark.asyncio
-    async def test_include_never_registered_returns_404(self):
-        """Include a worker that was never registered returns 404 with 'never registered'."""
-        router = make_router()
-        async with make_client(router) as client:
-            result = await client.put(
-                "/include_worker", json={"worker_url": "http://notexist:8888"}
+            _ = await client.post("/remove_worker", json={"worker_url": "http://w1:8888"})
+            result = await client.post(
+                "/remove_worker", json={"worker_url": "http://w1:8888"}
             )
 
         assert result.status_code == status.HTTP_404_NOT_FOUND
-        assert "never registered" in result.json()["error"]
+        assert result.json()["error"] == "Worker not found"
 
     @pytest.mark.asyncio
-    async def test_include_already_active_returns_400(self):
-        """Include a registered but non-excluded worker returns 400."""
-        router = make_router()
-        async with make_client(router) as client:
-            await client.post("/add_worker", json={"worker_url": "http://w1:8888"})
-            result = await client.put(
-                "/include_worker", json={"worker_url": "http://w1:8888"}
-            )
-
-        assert result.status_code == status.HTTP_400_BAD_REQUEST
-        assert result.json()["error"] == "Worker is already active"
-
-    @pytest.mark.asyncio
-    async def test_include_dead_worker_restores_to_active(self):
-        """Include a dead worker moves it back to the active pool."""
-        router = make_router()
-        async with make_client(router) as client:
-            await client.post("/add_worker", json={"worker_url": "http://w1:8888"})
-            await client.put("/exclude_worker", json={"worker_url": "http://w1:8888"})
-            result = await client.put(
-                "/include_worker", json={"worker_url": "http://w1:8888"}
-            )
-            workers = await client.get("/list_workers")
-
-        assert result.status_code == status.HTTP_200_OK
-        body = workers.json()
-        assert "http://w1:8888" in body["active_workers"]
-        assert "http://w1:8888" not in body["dead_workers"]
-
-    @pytest.mark.asyncio
-    async def test_exclude_keeps_session_routing(self):
-        """Excluding a worker does not proactively delete existing sticky sessions."""
+    async def test_remove_keeps_session_routing(self):
+        """Removing a worker does not proactively delete existing sticky sessions."""
         router = make_router()
         async with make_client(router) as client:
             await client.post("/add_worker", json={"worker_url": "http://w1:8888"})
             router.session_id_to_slots[build_request_id("traj-001", 0)] = {"regular": slot("http://w1:8888")}
             router.session_id_to_slots[build_request_id("traj-002", 0)] = {"regular": slot("http://w1:8888")}
-            await client.put("/exclude_worker", json={"worker_url": "http://w1:8888"})
+            await client.post("/remove_worker", json={"worker_url": "http://w1:8888"})
 
         assert router.session_id_to_slots[build_request_id("traj-001", 0)]["regular"] == slot("http://w1:8888")
         assert router.session_id_to_slots[build_request_id("traj-002", 0)]["regular"] == slot("http://w1:8888")
 
     @pytest.mark.asyncio
-    async def test_exclude_preserves_other_sessions(self):
-        """Excluding worker A does not affect sticky sessions bound to worker B."""
+    async def test_remove_preserves_other_sessions(self):
+        """Removing worker A does not affect sticky sessions bound to worker B."""
         router = make_router()
         async with make_client(router) as client:
             await client.post("/add_worker", json={"worker_url": "http://w1:8888"})
             await client.post("/add_worker", json={"worker_url": "http://w2:8888"})
             router.session_id_to_slots[build_request_id("traj-001", 0)] = {"regular": slot("http://w1:8888")}
             router.session_id_to_slots[build_request_id("traj-002", 0)] = {"regular": slot("http://w2:8888")}
-            await client.put("/exclude_worker", json={"worker_url": "http://w1:8888"})
+            await client.post("/remove_worker", json={"worker_url": "http://w1:8888"})
 
         assert router.session_id_to_slots[build_request_id("traj-001", 0)]["regular"] == slot("http://w1:8888")
         assert router.session_id_to_slots[build_request_id("traj-002", 0)]["regular"] == slot("http://w2:8888")
@@ -421,8 +412,9 @@ class TestWorkerManagement:
         assert body["attempt_id"] == 7
 
     @pytest.mark.asyncio
-    async def test_abort_session_aborts_worker_request_and_clears_session(self):
+    async def test_abort_session_aborts_worker_request_and_clears_session(self, monkeypatch):
         """Aborting one attempt sends its rid to the pinned worker and clears sticky routing."""
+        monkeypatch.setenv("SGLANG_ADMIN_API_KEY", "test-admin-key")
         router = make_router()
         request_id = build_request_id("traj-001", 0)
         router.session_id_to_slots[request_id] = {"regular": slot("http://w1:8888")}
@@ -441,6 +433,7 @@ class TestWorkerManagement:
         router._control_client.post.assert_awaited_once_with(
             "http://w1:8888/abort_request",
             json={"rid": request_id, "abort_all": False},
+            headers={"Authorization": "Bearer test-admin-key"},
         )
         assert request_id not in router.session_id_to_slots
 
@@ -468,8 +461,8 @@ class TestAbortAllWorkers:
     async def test_abort_all_success_clears_sessions_and_counts(self):
         """Successful abort-all clears sticky sessions and in-flight counts."""
         router = make_router()
-        counts_of(router)[slot("http://w1:8888")] = 2
-        counts_of(router)[slot("http://w2:8888")] = 1
+        register(router, "http://w1:8888", in_flight=2)
+        register(router, "http://w2:8888", in_flight=1)
         router.session_id_to_slots[build_request_id("traj-001", 0)] = {"regular": slot("http://w1:8888")}
         router.session_id_to_slots[build_request_id("traj-002", 0)] = {"regular": slot("http://w2:8888")}
         router._control_client.post = AsyncMock(
@@ -492,8 +485,8 @@ class TestAbortAllWorkers:
     async def test_abort_all_http_failure_preserves_sessions_and_counts(self):
         """A non-2xx worker response fails abort-all without clearing router state."""
         router = make_router()
-        counts_of(router)[slot("http://w1:8888")] = 2
-        counts_of(router)[slot("http://w2:8888")] = 1
+        register(router, "http://w1:8888", in_flight=2)
+        register(router, "http://w2:8888", in_flight=1)
         router.session_id_to_slots[build_request_id("traj-001", 0)] = {"regular": slot("http://w1:8888")}
         router._control_client.post = AsyncMock(
             side_effect=[
@@ -524,7 +517,7 @@ class TestAbortAllWorkers:
     async def test_abort_all_request_exception_preserves_sessions_and_counts(self):
         """A worker request exception fails abort-all without clearing router state."""
         router = make_router()
-        counts_of(router)[slot("http://w1:8888")] = 2
+        register(router, "http://w1:8888", in_flight=2)
         router.session_id_to_slots[build_request_id("traj-001", 0)] = {"regular": slot("http://w1:8888")}
         router._control_client.post = AsyncMock(side_effect=httpx.ConnectError("unreachable"))
 
@@ -619,16 +612,31 @@ class TestRoutingLogic:
         assert counts_of(router)[slot("http://w1:8888")] == 1
         assert counts_of(router)[slot("http://w2:8888")] == 0
 
-    def test_sticky_routing_skipped_when_worker_dead(self):
-        """Sticky routing falls back to least-loaded when pinned worker is dead."""
+    def test_sticky_routing_skipped_when_worker_removed(self):
+        """Sticky routing falls back to least-loaded when the pinned worker was removed."""
         router = self._make_router_with_workers(["http://w1:8888", "http://w2:8888"])
         router.session_id_to_slots[build_request_id("traj-001", 0)] = {"regular": slot("http://w1:8888")}
-        router.dead_workers.add("http://w1:8888")
+        router._unregister_worker("http://w1:8888")
 
         selected = select_one(router, build_request_id("traj-001", 0))
 
         assert selected == slot("http://w2:8888")
         assert router.session_id_to_slots[build_request_id("traj-001", 0)]["regular"] == slot("http://w2:8888")
+        assert slot("http://w1:8888") not in counts_of(router)
+
+    def test_sticky_routing_skipped_when_pinned_dp_group_gone(self):
+        """A worker re-added with fewer DP groups does not get its vanished slot back."""
+        router = make_router()
+        router.worker_dp_size["regular"] = {"http://w1:8888": 2}
+        counts_of(router).update({slot("http://w1:8888", 0): 0, slot("http://w1:8888", 1): 0})
+        router.session_id_to_slots[build_request_id("traj-001", 0)] = {"regular": slot("http://w1:8888", 1)}
+        router._unregister_worker("http://w1:8888")
+        register(router, "http://w1:8888")
+
+        selected = select_one(router, build_request_id("traj-001", 0))
+
+        assert selected == slot("http://w1:8888", 0)
+        assert list(counts_of(router)) == [slot("http://w1:8888", 0)]
 
     def test_sticky_routing_skipped_when_overloaded(self):
         """Sticky routing falls back when pinned worker exceeds the load threshold."""
@@ -666,14 +674,14 @@ class TestRoutingLogic:
     def test_no_workers_raises_runtime_error(self):
         """_select_slots raises RuntimeError when no workers are registered."""
         router = make_router()
-        with pytest.raises(RuntimeError, match="No healthy workers available"):
+        with pytest.raises(RuntimeError, match="No workers registered"):
             select_one(router, build_request_id("traj-001", 0))
 
-    def test_all_workers_dead_raises_runtime_error(self):
-        """_select_slots raises RuntimeError when all workers are in the dead pool."""
+    def test_all_workers_removed_raises_runtime_error(self):
+        """_select_slots raises RuntimeError once every worker has been removed."""
         router = self._make_router_with_workers(["http://w1:8888"])
-        router.dead_workers.add("http://w1:8888")
-        with pytest.raises(RuntimeError, match="No healthy workers available"):
+        router._unregister_worker("http://w1:8888")
+        with pytest.raises(RuntimeError, match="No workers registered"):
             select_one(router, build_request_id("traj-001", 0))
 
     def test_accumulate_reasoning_default_false(self):
@@ -756,7 +764,7 @@ class TestProxyForwarding:
 
     @pytest.mark.asyncio
     async def test_proxy_no_available_workers_returns_503(self):
-        """Proxy returns 503 when no healthy workers are registered."""
+        """Proxy returns 503 when no workers are registered."""
         router = make_proxy_router(make_store(("req-001", 0)))
         async with make_client(router, upstream_body={"messages": [{"role": "user", "content": "hi"}]}) as client:
             response = await client.post(
@@ -765,7 +773,7 @@ class TestProxyForwarding:
             )
 
         assert response.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
-        assert response.json() == {"error": "No healthy workers available"}
+        assert response.json() == {"error": "No workers registered"}
 
     @pytest.mark.asyncio
     async def test_proxy_forwards_worker_4xx_unchanged(self):
@@ -1065,7 +1073,7 @@ class TestProxyForwarding:
         async with proxy_client(
             router,
             upstream_body={"messages": [{"role": "user", "content": "hi"}]},
-            side_effect=httpx.RequestError("Connection refused"),
+            side_effect=aiohttp.ClientConnectionError("Connection refused"),
         ) as (client, _):
             response = await client.post(
                 "/req-001/0/v1/chat/completions",
@@ -1253,7 +1261,7 @@ class TestDpAttentionRouting:
             slot("http://w1:8888", 1),
         }
         body = workers.json()
-        assert body["active_workers"] == ["http://w1:8888"]
+        assert body["workers"] == ["http://w1:8888"]
         assert body["slot_load_stats"] == {"http://w1:8888": [0, 0]}
 
     @pytest.mark.asyncio
@@ -1334,3 +1342,155 @@ class TestDpAttentionRouting:
         forwarded = json.loads(request_mock.await_args.kwargs["content"])
         assert forwarded["routed_dp_rank"] == 0
         assert request_mock.await_args.kwargs["url"] == "http://w1:8888/generate"
+
+
+# ---------------------------------------------------------------------------
+# aiohttp upstream client (real transport against a local fake worker)
+# ---------------------------------------------------------------------------
+
+
+@asynccontextmanager
+async def fake_worker(mode: str = "ok"):
+    """Run a raw HTTP/1.1 worker on 127.0.0.1 and yield ``(url, stats)``.
+
+    mode: ``ok`` answers and keeps the connection alive, ``drop`` closes without answering,
+    ``status500`` answers HTTP 500. ``stats`` counts ``connections`` and ``requests``.
+    """
+    stats: Counter[str] = Counter()
+    writers: set[asyncio.StreamWriter] = set()
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        stats["connections"] += 1
+        writers.add(writer)
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = next(
+                    (int(line.split(b":", 1)[1]) for line in head.split(b"\r\n")
+                     if line.lower().startswith(b"content-length:")),
+                    0,
+                )
+                body = await reader.readexactly(length) if length else b""
+                stats["requests"] += 1
+                if mode == "drop":
+                    break
+                code, reason = (500, "Internal Server Error") if mode == "status500" else (200, "OK")
+                payload = json.dumps({"text": "ok", "echo": json.loads(body or b"{}")}).encode()
+                writer.write(
+                    f"HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(payload)}\r\n\r\n".encode() + payload
+                )
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writers.discard(writer)
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    try:
+        yield f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}", stats
+    finally:
+        for writer in list(writers):
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+def make_aiohttp_router(worker_url: str) -> Router:
+    """Router using the pooled aiohttp upstream client, with one routable worker."""
+    router = make_router()
+    register(router, worker_url)
+    return router
+
+
+AIOHTTP_UPSTREAM_BODY = {"input_ids": [1, 2, 3], "rid": build_request_id("req-001", 0)}
+
+class TestAiohttpUpstream:
+    """Forwarding over one pooled aiohttp session instead of a client per request."""
+
+    @pytest.mark.asyncio
+    async def test_forwards_and_reuses_pooled_connection(self):
+        """Body, status and JSON pass through; sequential forwards share one connection."""
+        async with fake_worker("ok") as (url, stats):
+            router = make_aiohttp_router(url)
+            try:
+                async with make_client(router, upstream_body=AIOHTTP_UPSTREAM_BODY) as client:
+                    responses = [
+                        await client.post("/req-001/0/v1/chat/completions", json={"messages": []})
+                        for _ in range(3)
+                    ]
+            finally:
+                await router.shutdown()
+
+        assert [r.status_code for r in responses] == [status.HTTP_200_OK] * 3
+        assert responses[0].json() == {"text": "ok", "echo": AIOHTTP_UPSTREAM_BODY}
+        assert responses[0].headers["content-type"] == "application/json"
+        assert stats == Counter(connections=1, requests=3)
+        assert counts_of(router)[slot(url)] == 0
+
+    @pytest.mark.asyncio
+    async def test_dropped_connection_returns_502_without_resend(self):
+        """The worker may already be generating, so a dropped request is never resent."""
+        async with fake_worker("drop") as (url, stats):
+            router = make_aiohttp_router(url)
+            try:
+                async with make_client(router, upstream_body=AIOHTTP_UPSTREAM_BODY) as client:
+                    response = await client.post("/req-001/0/v1/chat/completions", json={"messages": []})
+            finally:
+                await router.shutdown()
+
+        assert response.status_code == status.HTTP_502_BAD_GATEWAY
+        assert stats["requests"] == 1
+        assert counts_of(router)[slot(url)] == 0
+
+    @pytest.mark.asyncio
+    async def test_worker_5xx_forwarded_without_resend(self):
+        """An HTTP 5xx is a real worker answer: forwarded unchanged, not retried."""
+        async with fake_worker("status500") as (url, stats):
+            router = make_aiohttp_router(url)
+            try:
+                async with make_client(router, upstream_body=AIOHTTP_UPSTREAM_BODY) as client:
+                    response = await client.post("/req-001/0/v1/chat/completions", json={"messages": []})
+            finally:
+                await router.shutdown()
+
+        assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+        assert response.json()["text"] == "ok"
+        assert stats["requests"] == 1
+
+    @pytest.mark.asyncio
+    async def test_unreachable_worker_returns_502(self):
+        """Connection refused maps to 502 like the httpx path and releases the slot."""
+        url = "http://127.0.0.1:1"  # privileged port, nothing listens: connection refused
+        router = make_aiohttp_router(url)
+        try:
+            async with make_client(router, upstream_body=AIOHTTP_UPSTREAM_BODY) as client:
+                response = await client.post("/req-001/0/v1/chat/completions", json={"messages": []})
+        finally:
+            await router.shutdown()
+
+        assert response.status_code == status.HTTP_502_BAD_GATEWAY
+        assert "Upstream request failed" in response.json()["error"]
+        assert counts_of(router)[slot(url)] == 0
+
+    @pytest.mark.asyncio
+    async def test_shutdown_closes_session_owned_by_another_loop(self):
+        """In production the session lives on the router thread's loop; shutdown runs elsewhere."""
+        router = make_aiohttp_router("http://w1:8888")
+        loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=loop.run_forever, daemon=True)
+        thread.start()
+        try:
+            async def _create():
+                return router._get_generate_session()
+
+            session = await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_create(), loop))
+            assert not session.closed
+            await router.shutdown()
+            assert session.closed
+            assert router._generate_session is None
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=5)
+            loop.close()

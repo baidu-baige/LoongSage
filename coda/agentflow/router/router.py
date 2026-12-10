@@ -4,8 +4,8 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import random
-import ssl
 import threading
 import time
 from collections import Counter
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
+import aiohttp
 import httpx
 import uvicorn
 from fastapi import APIRouter, FastAPI, Request, status
@@ -31,10 +32,15 @@ WORKER_TYPE_DECODE = "decode"
 PD_ABORT_ORDER = (WORKER_TYPE_DECODE, WORKER_TYPE_PREFILL, WORKER_TYPE_REGULAR)
 # SGLang accepts bootstrap_room in [0, 2^63).
 BOOTSTRAP_ROOM_BITS = 63
-# httpx builds a fresh ``ssl.SSLContext`` (re-reading the CA bundle) inside every
-# ``AsyncClient``, synchronously on the event loop. ``_post_generate`` keeps one
-# client per request and shares only this context.
-_SSL_CONTEXT = ssl.create_default_context()
+
+
+def admin_auth_headers() -> dict[str, str]:
+    """Bearer header for SGLang admin routes, from the key SglangEngine puts in SGLANG_ADMIN_API_KEY.
+
+    Same as sglang.srt.utils.auth.admin_auth_headers, without importing sglang into the router.
+    """
+    key = os.environ.get("SGLANG_ADMIN_API_KEY")
+    return {"Authorization": f"Bearer {key}"} if key else {}
 
 
 class WorkerPayload(PydanticModel):
@@ -167,8 +173,6 @@ class Router:
 
         # worker_type -> WorkerSlot -> in-flight request count, one pool per type
         self.slot_request_counts: dict[str, dict[WorkerSlot, int]] = {}
-        # Worker URLs quarantined from the routing pool (URL granularity)
-        self.dead_workers: set[str] = set()
         # request_id (trajectory_id#attempt_id) -> worker_type -> pinned WorkerSlot
         # (sticky routing)
         self.session_id_to_slots: dict[str, dict[str, WorkerSlot]] = {}
@@ -191,6 +195,11 @@ class Router:
             timeout=config.proxy_timeout_seconds,
             limits=httpx.Limits(max_connections=self._max_connections),
         )
+        self._agent_server_keepalive_seconds = float(config.agent_server_keepalive_seconds)
+        self._rollout_client_keepalive_seconds = float(config.rollout_client_keepalive_seconds)
+        # aiohttp sessions bind to the loop they start on; built lazily on the router loop.
+        self._generate_session: aiohttp.ClientSession | None = None
+        self._generate_session_loop: asyncio.AbstractEventLoop | None = None
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
         self._startup_error: BaseException | None = None
@@ -216,8 +225,7 @@ class Router:
         management_router = APIRouter()
         management_router.post("/add_worker", response_model=None)(self.add_worker)
         management_router.get("/list_workers", response_model=None)(self.list_workers)
-        management_router.put("/exclude_worker", response_model=None)(self.exclude_worker)
-        management_router.put("/include_worker", response_model=None)(self.include_worker)
+        management_router.post("/remove_worker", response_model=None)(self.remove_worker)
         management_router.delete(
             "/release_session/{trajectory_id}/{attempt_id}",
             response_model=None,
@@ -297,7 +305,7 @@ class Router:
         """Reverse-lookup a URL's worker_type, or None when never registered.
 
         A URL lives under exactly one worker_type: an engine process has one
-        ``disaggregation_mode``, and mixed registration is rejected by add_worker.
+        ``disaggregation_mode``, and re-adding a URL replaces its earlier registration.
         """
         for worker_type, urls in self.worker_dp_size.items():
             if worker_url in urls:
@@ -309,28 +317,28 @@ class Router:
 
         For each registered worker_type: sticky per session first (the same slot for
         every turn of a trajectory attempt, which keeps SGLang's prefix cache on one DP
-        group), else the least-loaded healthy slot. A pinned slot is abandoned once it
-        carries more than that type's ``rollout_worker_load_threshold``.
+        group), else the least-loaded slot. A pinned slot is abandoned once it carries
+        more than that type's ``rollout_worker_load_threshold``, and is not reused once
+        it is no longer registered (its worker was removed, or re-added with fewer DP
+        groups).
         """
         if not self.worker_dp_size:
-            raise RuntimeError("No healthy workers available")
+            raise RuntimeError("No workers registered")
         # Select a slot for every type first, then commit the writes together.
         selected: dict[str, WorkerSlot] = {}
         for worker_type in sorted(self.worker_dp_size):
-            counts = self.slot_request_counts[worker_type]
+            counts = self.slot_request_counts.get(worker_type)
+            if not counts:
+                raise RuntimeError(f"No workers registered for {worker_type}")
             pinned = self.session_id_to_slots.get(request_id, {}).get(worker_type)
             if (
-                pinned is not None
-                and pinned.worker_url not in self.dead_workers
+                pinned in counts
                 and counts[pinned] <= self.rollout_worker_load_threshold[worker_type]
             ):
                 selected[worker_type] = pinned
                 logger.info("[route] sticky %s -> %s (%s)", request_id, pinned, worker_type)
                 continue
-            available = [s for s in counts if s.worker_url not in self.dead_workers]
-            if not available:
-                raise RuntimeError("No healthy workers available")
-            slot = min(available, key=counts.__getitem__)
+            slot = min(counts, key=counts.__getitem__)
             selected[worker_type] = slot
             logger.info("[route] new %s -> %s (%s)", request_id, slot, worker_type)
 
@@ -356,15 +364,17 @@ class Router:
     # -------------------------------------------------------------------------
 
     async def add_worker(self, payload: WorkerPayload) -> JSONResponse:
-        """Register a worker URL with its worker_type, DP group count, and bootstrap port for routing."""
+        """Register a worker URL with its worker_type, DP group count and bootstrap port.
+
+        Re-adding a known URL replaces the old registration. A host:port can only be
+        registered again once the old server has released the port, so this is a restarted
+        engine that got the port of a dead one, whether or not the dead one was removed.
+        """
         worker_url = payload.worker_url
         worker_type = payload.worker_type
         if self._worker_type_of(worker_url) is not None:
-            return JSONResponse(
-                status_code=status.HTTP_409_CONFLICT,
-                content={"error": "Worker already exists", "worker": worker_url},
-            )
-
+            self._unregister_worker(worker_url)
+            logger.info("[worker] replacing %s", worker_url)
         dp_size = max(1, int(payload.dp_size or 1))
         self.worker_dp_size.setdefault(worker_type, {})[worker_url] = dp_size
         counts = self.slot_request_counts.setdefault(worker_type, {})
@@ -386,7 +396,7 @@ class Router:
         )
 
     async def list_workers(self) -> JSONResponse:
-        """Return active, dead, and per-slot load state."""
+        """Return registered workers and their per-slot load."""
         slot_load: dict[str, list[int]] = {}
         worker_meta: dict[str, dict[str, Any]] = {}
         for worker_type, dp_sizes in self.worker_dp_size.items():
@@ -398,22 +408,35 @@ class Router:
                     "dp_size": dp_size,
                     "bootstrap_port": self.prefill_bootstrap_port.get(url),
                 }
-        active_workers = [url for url in worker_meta if url not in self.dead_workers]
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={
-                "active_workers": active_workers,
-                "dead_workers": list(self.dead_workers),
+                "workers": list(worker_meta),
                 "load_stats": {url: sum(counts) for url, counts in slot_load.items()},
                 "slot_load_stats": slot_load,
                 "worker_meta": worker_meta,
             },
         )
 
-    async def exclude_worker(self, payload: WorkerPayload) -> JSONResponse:
-        """Remove a worker from the active routing pool.
+    def _unregister_worker(self, worker_url: str) -> str | None:
+        """Drop a worker and all its slots from the routing pool; return its worker_type.
 
-        Excluding a prefill worker also aborts every session pinned to it, whose
+        Sticky sessions pinned to it are left in place; ``_select_slots`` re-pins them
+        on their next request because the slot is no longer registered.
+        """
+        worker_type = self._worker_type_of(worker_url)
+        for counts in self.slot_request_counts.values():
+            for slot in [s for s in counts if s.worker_url == worker_url]:
+                counts.pop(slot, None)
+        for urls in self.worker_dp_size.values():
+            urls.pop(worker_url, None)
+        self.prefill_bootstrap_port.pop(worker_url, None)
+        return worker_type
+
+    async def remove_worker(self, payload: WorkerPayload) -> JSONResponse:
+        """Remove a worker from routing. A restarted engine comes back via ``/add_worker``.
+
+        Removing a prefill worker also aborts every session pinned to it, whose
         decode peer is waiting for a KV push that will never arrive.
         """
         worker_url = payload.worker_url
@@ -423,17 +446,12 @@ class Router:
                 status_code=status.HTTP_404_NOT_FOUND,
                 content={"error": "Worker not found"},
             )
-        if worker_url in self.dead_workers:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"error": "Worker is already excluded"},
-            )
-        self.dead_workers.add(worker_url)
+        self._unregister_worker(worker_url)
         aborted_sessions = 0
         if worker_type == WORKER_TYPE_PREFILL:
             aborted_sessions = await self._abort_sessions_pinned_to_prefill(worker_url)
         logger.info(
-            "[worker] excluded %s (worker_type=%s aborted_sessions=%d)",
+            "[worker] removed %s (worker_type=%s aborted_sessions=%d)",
             worker_url, worker_type, aborted_sessions,
         )
         return JSONResponse(
@@ -443,31 +461,6 @@ class Router:
                 "worker": worker_url,
                 "worker_type": worker_type,
                 "aborted_sessions": aborted_sessions,
-            },
-        )
-
-    async def include_worker(self, payload: WorkerPayload) -> JSONResponse:
-        """Restore an excluded worker to the active pool."""
-        worker_url = payload.worker_url
-        worker_type = self._worker_type_of(worker_url)
-        if worker_type is None:
-            return JSONResponse(
-                status_code=status.HTTP_404_NOT_FOUND,
-                content={"error": "Worker not found (never registered)"},
-            )
-        if worker_url not in self.dead_workers:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"error": "Worker is already active"},
-            )
-        self.dead_workers.discard(worker_url)
-        logger.info("[worker] included %s (worker_type=%s)", worker_url, worker_type)
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content={
-                "status": "success",
-                "worker": worker_url,
-                "worker_type": worker_type,
             },
         )
 
@@ -502,7 +495,10 @@ class Router:
         for attempt in range(1, max_attempts + 1):
             try:
                 async with self._control_sem:
-                    response = await self._control_client.post(target_url, json=payload)
+                    # /abort_request is an SGLang admin route; SglangEngine sets the run's admin key.
+                    response = await self._control_client.post(
+                        target_url, json=payload, headers=admin_auth_headers()
+                    )
                 if 200 <= response.status_code < 300:
                     return None
                 failure = {
@@ -614,18 +610,16 @@ class Router:
         )
 
     async def abort_all_workers(self) -> JSONResponse:
-        """Abort all active workers and clear sticky session state."""
-        active_workers = [
-            w
-            for w in dict.fromkeys(
+        """Abort all registered workers and clear sticky session state."""
+        workers = list(
+            dict.fromkeys(
                 slot.worker_url
                 for counts in self.slot_request_counts.values()
                 for slot in counts
             )
-            if w not in self.dead_workers
-        ]
-        if not active_workers:
-            logger.info("[abort] no active workers")
+        )
+        if not workers:
+            logger.info("[abort] no workers registered")
             return JSONResponse(
                 status_code=status.HTTP_200_OK,
                 content={"status": "success", "workers_aborted": 0, "sessions_cleared": 0},
@@ -634,17 +628,17 @@ class Router:
         results = await asyncio.gather(
             *(
                 self._send_worker_abort_request(w, {"abort_all": True})
-                for w in active_workers
+                for w in workers
             ),
         )
         failed_workers = [r for r in results if r is not None]
-        success_count = len(active_workers) - len(failed_workers)
+        success_count = len(workers) - len(failed_workers)
 
         if failed_workers:
             logger.warning(
                 "[abort] workers=%d/%d failed=%s",
                 success_count,
-                len(active_workers),
+                len(workers),
                 failed_workers,
             )
             return JSONResponse(
@@ -667,7 +661,7 @@ class Router:
         logger.info(
             "[abort] workers=%d/%d sessions_cleared=%d",
             success_count,
-            len(active_workers),
+            len(workers),
             sessions_cleared,
         )
         return JSONResponse(
@@ -835,14 +829,16 @@ class Router:
         primary = WORKER_TYPE_DECODE if is_pd else WORKER_TYPE_REGULAR
         result = results[primary]
         if isinstance(result, Exception):
-            if isinstance(result, httpx.RequestError):
-                # httpx.TimeoutException derives from RequestError, so timeouts too.
+            # aiohttp.TimeoutError is asyncio.TimeoutError, so timeouts too.
+            if isinstance(result, (aiohttp.ClientError, asyncio.TimeoutError)):
                 if is_pd:
                     self.pd_decode_timeouts += 1
-                logger.error("[proxy] %s -> %s: %s", request_id, slots[primary], result)
+                # Never resent: the worker may already be generating.
+                error = f"{type(result).__name__}: {result}"
+                logger.error("[proxy] %s -> %s: %s", request_id, slots[primary], error)
                 return JSONResponse(
                     status_code=status.HTTP_502_BAD_GATEWAY,
-                    content={"error": f"Upstream request failed: {result}"},
+                    content={"error": f"Upstream request failed: {error}"},
                 )
             raise result
 
@@ -866,26 +862,47 @@ class Router:
     ) -> UpstreamResult:
         """Forward one prepared body to one worker's ``/generate`` and read it fully."""
         target_url = f"{slot.worker_url.rstrip('/')}/generate"
-        # Shares only the pre-built SSL context; the client itself stays per-request so
-        # one dispatch still owns exactly one connection (see ``_SSL_CONTEXT``).
-        generate_client = httpx.AsyncClient(
-            timeout=self.config.proxy_timeout_seconds, verify=_SSL_CONTEXT
-        )
-        try:
-            worker_response = await generate_client.request(
-                method=method,
-                url=target_url,
-                headers=headers,
-                content=body_bytes,
+        async with self._get_generate_session().request(
+            method, target_url, headers=headers, data=body_bytes
+        ) as worker_response:
+            return UpstreamResult(
+                status_code=worker_response.status,
+                headers=dict(worker_response.headers),
+                content=await worker_response.read(),
             )
-            content = await worker_response.aread()
-        finally:
-            await generate_client.aclose()
-        return UpstreamResult(
-            status_code=worker_response.status_code,
-            headers=dict(worker_response.headers),
-            content=content,
-        )
+
+    def _get_generate_session(self) -> aiohttp.ClientSession:
+        """Return the pooled aiohttp session for /generate, creating it on the current loop."""
+        if self._generate_session is None or self._generate_session.closed:
+            self._generate_session = aiohttp.ClientSession(
+                connector=aiohttp.TCPConnector(
+                    # One permit buys one connection in the regular topology but two
+                    # under PD (a prefill and a decode hop). A pair queuing here for a
+                    # second connection would burn its own request timeout, so the pool
+                    # holds two per permit.
+                    limit=2 * self._max_connections,
+                    keepalive_timeout=self._rollout_client_keepalive_seconds,
+                ),
+                timeout=aiohttp.ClientTimeout(total=self.config.proxy_timeout_seconds),
+                auto_decompress=False,  # pass upstream bytes through untouched
+            )
+            self._generate_session_loop = asyncio.get_running_loop()
+        return self._generate_session
+
+    async def _close_generate_session(self) -> None:
+        """Close the aiohttp session on the loop that owns it (the router thread's loop)."""
+        session, loop = self._generate_session, self._generate_session_loop
+        self._generate_session = self._generate_session_loop = None
+        if session is None or session.closed:
+            return
+        try:
+            if loop is not None and loop.is_running() and loop is not asyncio.get_running_loop():
+                future = asyncio.run_coroutine_threadsafe(session.close(), loop)
+                await asyncio.wait_for(asyncio.wrap_future(future), timeout=10)
+            else:
+                await session.close()
+        except Exception as exc:
+            logger.warning("[shutdown] failed to close upstream aiohttp session: %s", exc)
 
     def _inject(
         self,
@@ -947,7 +964,10 @@ class Router:
     def start_background(self, host: str, port: int) -> None:
         """Start uvicorn in a background thread."""
         self._server = uvicorn.Server(
-            uvicorn.Config(self.app, host=host, port=port, log_level="warning")
+            uvicorn.Config(
+                self.app, host=host, port=port, log_level="warning",
+                timeout_keep_alive=self._agent_server_keepalive_seconds,
+            )
         )
         self._startup_error = None
 
@@ -981,8 +1001,9 @@ class Router:
         raise RuntimeError(f"Router did not become ready within {timeout}s")
 
     async def shutdown(self) -> None:
-        """Stop uvicorn and close the upstream HTTP client."""
+        """Stop uvicorn and close the upstream HTTP clients."""
         await self._control_client.aclose()
+        await self._close_generate_session()
         if self._server is not None:
             self._server.should_exit = True
         _join_timeout = 10

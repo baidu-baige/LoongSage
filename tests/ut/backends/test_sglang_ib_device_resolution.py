@@ -28,6 +28,20 @@ def _stub(name: str, **attrs):
     return module
 
 
+def _forget_module(name: str) -> None:
+    """Drop ``name`` so the next import re-executes it against the stubs.
+
+    Popping ``sys.modules`` is not enough on its own: once a sibling test file has
+    imported the module, ``import coda.backends.sglang.engine`` hands back the module
+    object the parent package still holds, bound to the real sglang.
+    """
+    sys.modules.pop(name, None)
+    parent_name, _, attribute = name.rpartition(".")
+    parent = sys.modules.get(parent_name)
+    if parent is not None and hasattr(parent, attribute):
+        delattr(parent, attribute)
+
+
 def setup_module(module):
     """Install ray/sglang stubs and import the engine module."""
     global engine
@@ -38,6 +52,7 @@ def setup_module(module):
         "sglang.srt",
         "sglang.srt.server_args",
         "sglang.srt.utils",
+        "sglang.srt.utils.auth",
         "coda.backends.sglang.engine",
     ]:
         _ORIGINAL_SYS_MODULES[name] = sys.modules.get(name)
@@ -49,7 +64,9 @@ def setup_module(module):
     _stub("sglang.srt")
     _stub("sglang.srt.server_args", ServerArgs=MagicMock())
     _stub("sglang.srt.utils", kill_process_tree=MagicMock())
+    _stub("sglang.srt.utils.auth", admin_auth_headers=MagicMock(return_value={}))
 
+    _forget_module("coda.backends.sglang.engine")
     import coda.backends.sglang.engine as _engine
 
     engine = _engine
@@ -182,6 +199,7 @@ class TestComputeServerArgsWiring:
             {
                 "colocate": False,
                 "hf_model_path": "/models/stub",
+                "multimodal": {"enable": False},
                 "rollout": {"num_gpus_per_node": 8},
                 "trainer": {
                     "use_rollout_routing_replay": False,

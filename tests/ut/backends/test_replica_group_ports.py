@@ -22,12 +22,26 @@ def _stub(name: str, **attrs):
     return module
 
 
+def _forget_module(name: str) -> None:
+    """Drop ``name`` so the next import re-executes it against the stubs.
+
+    Popping ``sys.modules`` is not enough on its own: once a sibling test file has
+    imported the module, ``from coda.backends import replica_group`` hands back the
+    module object the parent package still holds, bound to the real ray.
+    """
+    sys.modules.pop(name, None)
+    parent_name, _, attribute = name.rpartition(".")
+    parent = sys.modules.get(parent_name)
+    if parent is not None and hasattr(parent, attribute):
+        delattr(parent, attribute)
+
+
 def setup_module(module):
     global allocate
     names = ["ray", "coda.backends.sglang.engine", "coda.backends.replica_group"]
     for name in names:
         _ORIGINAL_SYS_MODULES[name] = sys.modules.get(name)
-    sys.modules.pop("coda.backends.replica_group", None)
+    _forget_module("coda.backends.replica_group")
     # Fake engines return plain values from .remote(), so ray.get is the identity.
     _stub("ray", get=lambda x: x)
     _stub("coda.backends.sglang.engine", SglangEngine=MagicMock())

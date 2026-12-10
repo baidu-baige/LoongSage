@@ -15,6 +15,7 @@ import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import httpx
 import pytest
 from fastapi import status
@@ -25,6 +26,7 @@ from coda.agentflow.router.router import (
     WORKER_TYPE_PREFILL,
     Router,
     WorkerSlot,
+    admin_auth_headers,
 )
 from coda.agentflow.utils import build_request_id
 
@@ -38,6 +40,8 @@ ROUTER_PD_CONFIG = {
     "accumulate_reasoning": False,
     "rollout_worker_load_threshold": PD_THRESHOLDS,
     "max_connections": 512,
+    "agent_server_keepalive_seconds": 30,
+    "rollout_client_keepalive_seconds": 10,
     "middleware": {},
 }
 
@@ -114,13 +118,21 @@ async def register_pair(
         assert result.status_code == status.HTTP_200_OK, result.text
 
 
-def worker_response(status_code: int = 200, body: bytes = b'{"text": "ok"}') -> MagicMock:
-    """A stand-in for the httpx response of one worker's /generate."""
-    response = MagicMock()
-    response.status_code = status_code
-    response.headers = {"content-type": "application/json"}
-    response.aread = AsyncMock(return_value=body)
-    return response
+class FakeWorkerResponse:
+    """A stand-in for the aiohttp response of one worker's /generate."""
+
+    def __init__(self, status_code: int = 200, body: bytes = b'{"text": "ok"}'):
+        self.status = status_code
+        self.headers = {"content-type": "application/json"}
+        self._body = body
+
+    async def read(self) -> bytes:
+        return self._body
+
+
+def worker_response(status_code: int = 200, body: bytes = b'{"text": "ok"}') -> FakeWorkerResponse:
+    """One worker's reply to a forwarded /generate."""
+    return FakeWorkerResponse(status_code, body)
 
 
 @asynccontextmanager
@@ -128,29 +140,30 @@ async def pd_proxy_client(router: Router, *, upstream_body, replies: dict):
     """Yield ``(client, calls, state)`` with per-worker ``/generate`` replies.
 
     ``replies`` maps a URL prefix to a response, an exception to raise, or an async
-    callable. ``Router._post_generate`` builds a throwaway client per forward, so the
-    seam is the constructor; the ASGI client is created before the patch so it keeps
-    the real httpx.
+    callable. ``Router._post_generate`` sends through the pooled aiohttp session, so
+    the seam is ``_get_generate_session``: it returns a fake session whose
+    ``request`` records the call and plays the reply back.
     """
     state: dict = {}
     async with make_client(router, upstream_body=upstream_body, state_sink=state) as client:
         calls: list[tuple[str, bytes]] = []
 
-        async def _request(*, method, url, headers, content):
-            calls.append((url, content))
+        @asynccontextmanager
+        async def _request(method, url, headers=None, data=None):
+            calls.append((url, data))
             for prefix, reply in replies.items():
                 if url.startswith(prefix):
                     if isinstance(reply, BaseException):
                         raise reply
                     if asyncio.iscoroutinefunction(reply):
-                        return await reply()
-                    return reply
+                        reply = await reply()
+                    yield reply
+                    return
             raise AssertionError(f"unexpected upstream url {url}")
 
-        generate_client = MagicMock()
-        generate_client.request = AsyncMock(side_effect=_request)
-        generate_client.aclose = AsyncMock()
-        with patch.object(httpx, "AsyncClient", return_value=generate_client):
+        session = MagicMock()
+        session.request = _request
+        with patch.object(router, "_get_generate_session", return_value=session):
             yield client, calls, state
 
 
@@ -193,20 +206,42 @@ class TestPdRegistration:
         assert set(router.slot_request_counts) == {"prefill", "decode"}
 
     @pytest.mark.asyncio
-    async def test_known_url_always_returns_409(self):
-        """Live or excluded, a URL already in the tables is a duplicate."""
+    async def test_known_url_replaces_the_registration(self):
+        """A restarted engine that got a live URL's port replaces it, in its own pool."""
         router = make_pd_router()
         await register_pair(router)
         async with make_client(router) as client:
             live = await client.post(
                 "/add_worker", json={"worker_url": "http://d1:2000", "worker_type": "decode"}
             )
-            await client.put("/exclude_worker", json={"worker_url": "http://d1:2000"})
-            excluded = await client.post(
+            await client.post("/remove_worker", json={"worker_url": "http://d1:2000"})
+            removed = await client.post(
                 "/add_worker", json={"worker_url": "http://d1:2000", "worker_type": "decode"}
             )
-        assert live.status_code == status.HTTP_409_CONFLICT
-        assert excluded.status_code == status.HTTP_409_CONFLICT
+
+        assert live.status_code == status.HTTP_200_OK
+        assert removed.status_code == status.HTTP_200_OK
+        assert router.worker_dp_size == {
+            "prefill": {"http://p1:2000": 1},
+            "decode": {"http://d1:2000": 1},
+        }
+
+    @pytest.mark.asyncio
+    async def test_a_url_moves_to_the_pool_it_is_re_added_in(self):
+        """One URL lives under exactly one worker_type; the latest registration wins."""
+        router = make_pd_router()
+        await register_pair(router)
+        async with make_client(router) as client:
+            result = await client.post(
+                "/add_worker", json={"worker_url": "http://d1:2000", "worker_type": "prefill"}
+            )
+
+        assert result.status_code == status.HTTP_200_OK
+        assert router.worker_dp_size["decode"] == {}
+        assert router.worker_dp_size["prefill"] == {
+            "http://p1:2000": 1,
+            "http://d1:2000": 1,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -269,15 +304,35 @@ class TestPdSlotSelection:
         router = make_pd_router()
         await register_pair(router)
         async with make_client(router) as client:
-            await client.put("/exclude_worker", json={"worker_url": "http://d1:2000"})
+            await client.post("/remove_worker", json={"worker_url": "http://d1:2000"})
         prefill_slot = WorkerSlot("http://p1:2000", 0)
 
         for _ in range(3):
-            with pytest.raises(RuntimeError, match="No healthy workers available"):
+            with pytest.raises(RuntimeError, match="No workers registered for decode"):
                 router._select_slots(build_request_id("traj-001", 0))
 
         assert router.slot_request_counts["prefill"][prefill_slot] == 0
         assert router.session_id_to_slots == {}
+
+    @pytest.mark.asyncio
+    async def test_removed_prefill_is_not_sticky_even_after_it_comes_back(self):
+        """A session pinned to a removed prefill slot re-pins; decode stays sticky."""
+        router = make_pd_router()
+        await register_pair(router)
+        async with make_client(router) as client:
+            await client.post(
+                "/add_worker", json={"worker_url": "http://p2:2000", "worker_type": "prefill"}
+            )
+        request_id = build_request_id("traj-001", 0)
+        first = router._select_slots(request_id)
+        router._finish_slot(first)
+        assert first["prefill"] == WorkerSlot("http://p1:2000", 0)
+
+        router._unregister_worker("http://p1:2000")
+        second = router._select_slots(request_id)
+
+        assert second["prefill"] == WorkerSlot("http://p2:2000", 0)
+        assert second["decode"] == first["decode"]
 
 
 # ---------------------------------------------------------------------------
@@ -411,6 +466,7 @@ class TestPdFanOut:
         router._control_client.post.assert_awaited_once_with(
             "http://d1:2000/abort_request",
             json={"rid": build_request_id("traj-001", 0), "abort_all": False},
+            headers=admin_auth_headers(),
         )
         assert router.pd_prefill_failures == 1
 
@@ -420,7 +476,7 @@ class TestPdFanOut:
         await register_pair(router)
         router._control_client.post = AsyncMock(return_value=httpx.Response(200, json={}))
         replies = {
-            "http://p1:2000": httpx.ConnectError("refused"),
+            "http://p1:2000": aiohttp.ClientConnectionError("refused"),
             "http://d1:2000": worker_response(),
         }
         async with pd_proxy_client(
@@ -438,7 +494,7 @@ class TestPdFanOut:
         await register_pair(router)
         replies = {
             "http://p1:2000": worker_response(),
-            "http://d1:2000": httpx.ConnectTimeout("timed out"),
+            "http://d1:2000": asyncio.TimeoutError("timed out"),
         }
         async with pd_proxy_client(
             router, upstream_body={"input_ids": [1]}, replies=replies
@@ -483,13 +539,13 @@ class TestPdFanOut:
         router = make_pd_router()
         await register_pair(router)
         async with make_client(router) as control:
-            await control.put("/exclude_worker", json={"worker_url": "http://d1:2000"})
+            await control.post("/remove_worker", json={"worker_url": "http://d1:2000"})
 
         async with make_client(router, upstream_body={"input_ids": [1]}) as client:
             result = await client.post("/traj-001/0/v1/chat/completions")
 
         assert result.status_code == status.HTTP_503_SERVICE_UNAVAILABLE
-        assert result.json() == {"error": "No healthy workers available"}
+        assert result.json() == {"error": "No workers registered for decode"}
 
 
 # ---------------------------------------------------------------------------
@@ -562,7 +618,7 @@ class TestPdAbort:
         assert router.slot_request_counts["decode"] == {WorkerSlot("http://d1:2000", 0): 0}
 
     @pytest.mark.asyncio
-    async def test_excluding_a_prefill_aborts_its_pinned_sessions(self):
+    async def test_removing_a_prefill_aborts_its_pinned_sessions(self):
         """Its decode peer is parked on a KV push that will never arrive."""
         router = make_pd_router()
         await register_pair(router)
@@ -571,32 +627,46 @@ class TestPdAbort:
         router._control_client.post = AsyncMock(return_value=httpx.Response(200, json={}))
 
         async with make_client(router) as client:
-            result = await client.put(
-                "/exclude_worker", json={"worker_url": "http://p1:2000"}
+            result = await client.post(
+                "/remove_worker", json={"worker_url": "http://p1:2000"}
             )
 
         assert result.status_code == status.HTTP_200_OK
         assert result.json()["aborted_sessions"] == 2
         assert result.json()["worker_type"] == "prefill"
         assert router.session_id_to_slots == {}
+        assert router.worker_dp_size["prefill"] == {}
         assert {c.args[0] for c in router._control_client.post.await_args_list} == {
             "http://d1:2000/abort_request"
         }
 
     @pytest.mark.asyncio
-    async def test_excluding_a_decode_aborts_nothing(self):
+    async def test_removing_a_decode_aborts_nothing(self):
         router = make_pd_router()
         await register_pair(router)
         router._select_slots(build_request_id("traj-001", 0))
         router._control_client.post = AsyncMock(return_value=httpx.Response(200, json={}))
 
         async with make_client(router) as client:
-            result = await client.put(
-                "/exclude_worker", json={"worker_url": "http://d1:2000"}
+            result = await client.post(
+                "/remove_worker", json={"worker_url": "http://d1:2000"}
             )
 
         assert result.json()["aborted_sessions"] == 0
         router._control_client.post.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_removing_a_prefill_twice_reports_404(self):
+        """ReplicaGroup.kill_engine tolerates the 404 of an already-removed worker."""
+        router = make_pd_router()
+        await register_pair(router)
+        async with make_client(router) as client:
+            first = await client.post("/remove_worker", json={"worker_url": "http://p1:2000"})
+            again = await client.post("/remove_worker", json={"worker_url": "http://p1:2000"})
+
+        assert first.status_code == status.HTTP_200_OK
+        assert again.status_code == status.HTTP_404_NOT_FOUND
+        assert again.json() == {"error": "Worker not found"}
 
 
 # ---------------------------------------------------------------------------
@@ -615,7 +685,7 @@ class TestPdControlPlane:
         async with make_client(router) as client:
             body = (await client.get("/list_workers")).json()
 
-        assert sorted(body["active_workers"]) == ["http://d1:2000", "http://p1:2000"]
+        assert sorted(body["workers"]) == ["http://d1:2000", "http://p1:2000"]
         assert body["load_stats"] == {"http://p1:2000": 0, "http://d1:2000": 0}
         assert body["slot_load_stats"] == {"http://p1:2000": [0], "http://d1:2000": [0]}
         assert body["worker_meta"] == {
@@ -632,40 +702,43 @@ class TestPdControlPlane:
         }
 
     @pytest.mark.asyncio
-    async def test_excluded_worker_drops_out_of_active_workers(self):
-        """A rebuilt engine usually returns on a new port; both coexist in the tables."""
+    async def test_removed_worker_leaves_the_tables(self):
+        """A rebuilt engine returns on a new port; the dead one must not be routed to."""
         router = make_pd_router()
         await register_pair(router)
-        router._control_client.post = AsyncMock(return_value=httpx.Response(200, json={}))
 
         async with make_client(router) as client:
-            await client.put("/exclude_worker", json={"worker_url": "http://d1:2000"})
+            await client.post("/remove_worker", json={"worker_url": "http://d1:2000"})
             await client.post(
                 "/add_worker", json={"worker_url": "http://d9:2000", "worker_type": "decode"}
             )
             body = (await client.get("/list_workers")).json()
 
-        assert sorted(body["active_workers"]) == ["http://d9:2000", "http://p1:2000"]
-        assert body["dead_workers"] == ["http://d1:2000"]
-        # Routing never picks it again: candidates are filtered by dead_workers.
+        assert sorted(body["workers"]) == ["http://d9:2000", "http://p1:2000"]
+        assert router.worker_dp_size["decode"] == {"http://d9:2000": 1}
         slots = router._select_slots(build_request_id("traj-001", 0))
         assert slots["decode"] == WorkerSlot("http://d9:2000", 0)
 
     @pytest.mark.asyncio
-    async def test_include_worker_restores_the_slot(self):
+    async def test_re_adding_a_removed_worker_registers_it_again(self):
         router = make_pd_router()
         await register_pair(router)
-        router._control_client.post = AsyncMock(return_value=httpx.Response(200, json={}))
 
         async with make_client(router) as client:
-            await client.put("/exclude_worker", json={"worker_url": "http://p1:2000"})
-            result = await client.put(
-                "/include_worker", json={"worker_url": "http://p1:2000"}
+            await client.post("/remove_worker", json={"worker_url": "http://p1:2000"})
+            result = await client.post(
+                "/add_worker",
+                json={
+                    "worker_url": "http://p1:2000",
+                    "worker_type": "prefill",
+                    "bootstrap_port": 2002,
+                },
             )
 
         assert result.status_code == status.HTTP_200_OK
         assert result.json()["worker_type"] == "prefill"
         assert router.slot_request_counts["prefill"] == {WorkerSlot("http://p1:2000", 0): 0}
+        assert router.prefill_bootstrap_port == {"http://p1:2000": 2002}
         slots = router._select_slots(build_request_id("traj-001", 0))
         assert slots["prefill"] == WorkerSlot("http://p1:2000", 0)
 
@@ -674,17 +747,21 @@ class TestPdControlPlane:
         router = make_pd_router()
         await register_pair(router)
         async with make_client(router) as client:
-            excluded = await client.put(
-                "/exclude_worker", json={"worker_url": "http://nope:2000"}
-            )
-            included = await client.put(
-                "/include_worker", json={"worker_url": "http://nope:2000"}
+            removed = await client.post(
+                "/remove_worker", json={"worker_url": "http://nope:2000"}
             )
 
-        assert excluded.status_code == status.HTTP_404_NOT_FOUND
-        assert excluded.json() == {"error": "Worker not found"}
-        assert included.status_code == status.HTTP_404_NOT_FOUND
-        assert included.json() == {"error": "Worker not found (never registered)"}
+        assert removed.status_code == status.HTTP_404_NOT_FOUND
+        assert removed.json() == {"error": "Worker not found"}
+
+    @pytest.mark.asyncio
+    async def test_generate_pool_holds_two_connections_per_permit(self):
+        """A PD pair spends one forwarding permit but opens one connection per hop."""
+        router = make_pd_router(max_connections=7)
+        try:
+            assert router._get_generate_session()._connector.limit == 14
+        finally:
+            await router.shutdown()
 
     @pytest.mark.asyncio
     async def test_release_session_drops_the_whole_pair(self):
