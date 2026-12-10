@@ -8,7 +8,7 @@ version = "0.2.1"
 description = "LoongSage: a scalable RL post-training framework for LLMs and agents"
 readme = "README.md"
 requires-python = ">=3.12"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 
 # Runtime dependencies are currently pinned in docker/Dockerfile and are not
 # duplicated here; LoongSage is expected to run inside the provided image.
