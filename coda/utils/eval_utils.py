@@ -27,17 +27,27 @@ METADATA_METRIC_REDUCERS = {
     "mean": lambda xs: sum(xs) / len(xs),
     "min": min,
     "max": max,
+    "sum": sum,
 }
 
 
-def metadata_metrics(metadata: dict | None) -> dict[str, float]:
-    """Numeric trajectory metadata keyed ``metric/<spec>`` as ``{spec: value}``."""
-    return {k[len(METADATA_METRIC_PREFIX):]: float(v) for k, v in (metadata or {}).items()
+def metadata_metrics(metadata: dict | None) -> dict[str, int | float]:
+    """Numeric ``metric/<spec>`` metadata as ``{spec: value}``, preserving int/float types."""
+    return {k[len(METADATA_METRIC_PREFIX):]: v for k, v in (metadata or {}).items()
             if k.startswith(METADATA_METRIC_PREFIX) and isinstance(v, (int, float))}
 
 
 def _parse_metric_spec(spec: str) -> tuple[str, list[str]]:
-    """``"x"`` -> ``("x", ["mean"])``; ``"min,max/x"`` -> ``("x", ["min", "max"])``."""
+    """Parse a metric spec (without ``metric/``) into its name and reductions.
+
+    ``"x"`` -> ``("x", ["mean"])``; ``"sum/x"`` -> ``("x", ["sum"])``.
+    Comma-separated known reductions are deduplicated in order. Entirely unknown
+    prefixes stay part of the name for compatibility; mixing known and unknown
+    reductions raises ValueError, logged and skipped by reduce_metadata_metrics.
+
+    ``sum`` totals the values over the reduction scope (one rollout step, or one eval
+    round of a dataset), so a 0/1 flag reports how many trajectories set it.
+    """
     head, sep, name = spec.partition("/")
     if sep and name:
         reductions = [r.strip() for r in head.split(",") if r.strip()]
@@ -51,15 +61,24 @@ def _parse_metric_spec(spec: str) -> tuple[str, list[str]]:
     return spec, ["mean"]
 
 
-def reduce_metadata_metrics(values_by_spec: dict[str, list[float]]) -> dict[str, float]:
-    """Reduce ``{spec: values}`` into ``{<name>_<reduction>: value}``."""
-    out: dict[str, float] = {}
+def reduce_metadata_metrics(values_by_spec: dict[str, list[int | float]]) -> dict[str, int | float]:
+    """Reduce metrics; integer sums stay int, other reductions keep float outputs.
+
+    Float-valued sums remain float rather than truncating non-count metrics.
+    Invalid specs are logged as warnings and skipped; they contribute no output entry.
+    """
+    out: dict[str, int | float] = {}
     for spec, values in values_by_spec.items():
         if not values:
             continue
-        name, reductions = _parse_metric_spec(spec)
+        try:
+            name, reductions = _parse_metric_spec(spec)
+        except ValueError as exc:
+            logger.warning("Skipping invalid metadata metric: %s", exc)
+            continue
         for r in reductions:
-            out[f"{name}_{r}"] = float(METADATA_METRIC_REDUCERS[r](values))
+            value = METADATA_METRIC_REDUCERS[r](values)
+            out[f"{name}_{r}"] = value if r == "sum" else float(value)
     return out
 
 
@@ -121,7 +140,7 @@ def _dataset_metrics(label: str, group_rewards: list[list[float]]) -> dict[str, 
     return metrics
 
 
-def compute_eval_metrics(eval_traj_groups: list[TrajectoryGroup]) -> dict[str, float]:
+def compute_eval_metrics(eval_traj_groups: list[TrajectoryGroup]) -> dict[str, int | float]:
     """Compute flat ``eval/...`` metrics from the eval trajectory groups of one round.
 
     Groups are bucketed by ``ds_index`` (the training source each eval set was derived
@@ -138,7 +157,7 @@ def compute_eval_metrics(eval_traj_groups: list[TrajectoryGroup]) -> dict[str, f
     for g in eval_traj_groups:
         ds_index_to_traj_groups[g.trajectories[0].ds_index].append(g)
 
-    metrics: dict[str, float] = {}
+    metrics: dict[str, int | float] = {}
     mean_values: list[float] = []
     for ds_index, traj_groups in sorted(ds_index_to_traj_groups.items()):
         # ds_index is a data source's only identity: dataset.name denotes a data format
@@ -147,7 +166,7 @@ def compute_eval_metrics(eval_traj_groups: list[TrajectoryGroup]) -> dict[str, f
         group_rewards = [[float(t.reward or 0.0) for t in g.trajectories] for g in traj_groups]
         ds_metrics = _dataset_metrics(label, group_rewards)
         # Custom "metric/<spec>" trajectory metadata.
-        extra: dict[str, list[float]] = defaultdict(list)
+        extra: dict[str, list[int | float]] = defaultdict(list)
         for g in traj_groups:
             for t in g.trajectories:
                 for spec, value in metadata_metrics(t.metadata).items():
