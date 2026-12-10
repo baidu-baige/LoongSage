@@ -27,7 +27,7 @@ data_source:
   reward:
     name: dapo_math
     overlong_penalty_length: 4096
-  num_prompts_per_step: 16
+  num_prompts_per_step: 64
   num_trajectories_per_prompt: 8
   max_response_len_per_trajectory: 20480
 
@@ -50,7 +50,7 @@ agentflow:
 trainer:
   num_gpus_per_node: 8
   num_nodes: 1
-  mini_batch_size: 64
+  mini_batch_size: 128
   max_tokens_per_gpu: 20480
   use_dynamic_batch_size: true
   use_rollout_routing_replay: true
