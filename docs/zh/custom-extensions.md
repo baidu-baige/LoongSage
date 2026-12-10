@@ -34,3 +34,29 @@ coda/custom/
 reward、agent、sandbox、algorithms 这四个内建包各自也会扫描本包，所以把实现放到 [coda/reward/functions/](../../coda/reward/functions/)、[coda/agentflow/agent/](../../coda/agentflow/agent/)、[coda/agentflow/sandbox/](../../coda/agentflow/sandbox/)、[coda/algorithms/](../../coda/algorithms/) 下同样会被发现 —— 内置实现就放在那里，阅读时可作参考。
 
 新增自己的扩展推荐统一用 `coda/custom/`：一个目录覆盖全部扩展点，且不与框架代码混在一起。
+
+## 4. Rollout 扩展
+
+`coda/backends/rollout_extension.py` 提供 rollout 侧扩展点（serving 参数、
+校验、权重 selector、指标）。插件放在 `coda/custom/`，按注册名激活：
+
+```python
+from coda.backends.rollout_extension import RolloutExtension, register_rollout_extension
+
+@register_rollout_extension("my-rollout")
+class MyRolloutExtension(RolloutExtension):
+    def validate(self, config): ...
+    def server_args(self, config, worker_type): ...
+    def prefill_arg_prefixes(self, config): return ()
+    def weight_update_selector(self, config): return "target"
+    def step_metrics(self, raw, worker_types): return {}
+```
+
+```yaml
+rollout:
+  extensions: [my-rollout]
+```
+
+Rollout 扩展只在 driver 解析（早于 GPU 调度）。rollout actor 只接收展开后的
+`sglang_args` 并返回原始 `/get_server_info` / `/metrics` 指标，不 import
+`coda.custom`。

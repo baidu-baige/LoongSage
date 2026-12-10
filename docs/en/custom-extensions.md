@@ -22,7 +22,7 @@ Registries are per-process, so `coda/custom/` is loaded once in every process th
 
 | Process | Load site | Extension points covered |
 | --- | --- | --- |
-| Driver (training entry point) | `main()` in [trainer.py](../../coda/controller/trainer.py) | agent, reward, sandbox, data filter, sliding window strategy |
+| Driver (training entry point) | `main()` in [trainer.py](../../coda/controller/trainer.py) | agent, reward, sandbox, data filter, sliding window strategy, rollout extension |
 | Train / teacher Ray actors | [TrainWorker](../../coda/backends/train_worker.py) / [TeacherWorker](../../coda/backends/teacher_worker.py) constructors | advantage, policy loss, KL method |
 
 ## 2. Error Handling
@@ -34,3 +34,30 @@ If a module fails to import — a missing third-party dependency, for instance �
 The reward, agent, sandbox, and algorithms packages each also scan themselves, so an implementation placed in [coda/reward/functions/](../../coda/reward/functions/), [coda/agentflow/agent/](../../coda/agentflow/agent/), [coda/agentflow/sandbox/](../../coda/agentflow/sandbox/), or [coda/algorithms/](../../coda/algorithms/) is discovered as well — that is where the built-in implementations live, and they are worth reading as references.
 
 For your own extensions, prefer `coda/custom/`: one directory covers every extension point and keeps your code out of the framework tree. 
+
+## 4. Rollout Extensions
+
+`coda/backends/rollout_extension.py` exposes a registry for rollout-side
+capabilities (serving args, validation, weight selectors, metrics). A plugin
+lives under `coda/custom/` and is activated by name:
+
+```python
+from coda.backends.rollout_extension import RolloutExtension, register_rollout_extension
+
+@register_rollout_extension("my-rollout")
+class MyRolloutExtension(RolloutExtension):
+    def validate(self, config): ...
+    def server_args(self, config, worker_type): ...
+    def prefill_arg_prefixes(self, config): return ()
+    def weight_update_selector(self, config): return "target"
+    def step_metrics(self, raw, worker_types): return {}
+```
+
+```yaml
+rollout:
+  extensions: [my-rollout]
+```
+
+Rollout extensions are resolved in the driver, before GPU scheduling. Rollout
+actors receive the expanded `sglang_args` and return raw `/get_server_info` /
+`/metrics` payloads; they do not import `coda.custom`.

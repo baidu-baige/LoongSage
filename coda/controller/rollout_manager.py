@@ -13,6 +13,7 @@ import copy
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS 
 from coda.utils.health_monitor import RolloutHealthMonitor
 from coda.transfer_mesh import ChannelMeta
+from coda.backends.rollout_extension import apply_rollout_extensions, build_rollout_extensions
 from coda.backends.sglang.engine import SglangEngine
 from coda.backends.replica_group import ReplicaGroup
  
@@ -25,14 +26,19 @@ class RolloutManager:
     ``num_gpus_per_replica`` (e.g. prefill TP=2, decode TP=4).
     """
 
-    def __init__(self, config, scheduler):
+    def __init__(self, config, scheduler, extensions=None):
         """Initialize the rollout manager.
  
         Args:
             config: Configuration arguments.
             scheduler: Ray scheduler for resource allocation.
+            extensions: Pre-built RolloutExtension instances. When omitted,
+                they are built from ``config.rollout.extensions``.
         """
         self.config = config
+        self.extensions = (
+            list(extensions) if extensions is not None else build_rollout_extensions(config)
+        )
         self._validate_config()
         self.replica_groups = self._create_replica_groups(scheduler)
 
@@ -48,8 +54,7 @@ class RolloutManager:
 
         if self.config.rollout.backend == "sglang":
             self.config = SglangEngine.validate_config(self.config)
-            
-        # todo validate
+            apply_rollout_extensions(self.config, self.extensions)
 
 
     def _create_replica_groups(self, scheduler):
@@ -208,6 +213,22 @@ class RolloutManager:
                 [engine.resume_memory_occupation.remote(tags=[GPU_MEMORY_TYPE_WEIGHTS]) for engine in new_engines_all]
             )
  
+    def _weight_update_selector(self) -> str:
+        """Return the single SGLang weight-update selector for this run."""
+        config = getattr(self, "config", None)
+        selectors = {
+            extension.weight_update_selector(config)
+            for extension in self.extensions
+        }
+        if not selectors:
+            return "target"
+        if len(selectors) > 1:
+            raise ValueError(f"Rollout extensions disagree on weight selector: {selectors}")
+        selector = selectors.pop()
+        if selector not in ("target", "draft", "all"):
+            raise ValueError(f"Invalid rollout extension weight selector: {selector!r}")
+        return selector
+
     def async_update_weights(self, meta: ChannelMeta, weight_version: int):
         """Async update weights for all rollout engines.
 
@@ -215,6 +236,7 @@ class RolloutManager:
             meta: The ChannelMeta.
             weight_version: Rollout model version label to expose in SGLang responses.
         """
+        selector = self._weight_update_selector()
         engines = [engine for replica in self.replica_groups for engine in replica.engines]
         handles = []
         for i in range(len(engines)):
@@ -222,8 +244,69 @@ class RolloutManager:
             engine_meta.engine_id = i
             meta_dict = dataclasses.asdict(engine_meta)
             meta_dict["weight_version"] = str(weight_version)
-            handles.append(engines[i].update_weights_from_channel.remote(meta_dict))
+            handles.append(engines[i].update_weights_from_channel.remote(meta_dict, selector))
         return handles
+
+    def get_extension_metrics(
+        self,
+        weight_version: int | None = None,
+        timeout: float = 5.0,
+    ) -> dict[str, float]:
+        """Collect raw engine metrics and let extensions parse them.
+
+        The driver owns registry lookups; rollout actors only return raw
+        ``/get_server_info`` / ``/metrics`` payloads. Collection failures are
+        warnings, never training failures.
+        """
+        if not self.extensions or not self.replica_groups:
+            return {}
+
+        config = getattr(self, "config", None)
+        active_extensions = [
+            extension
+            for extension in self.extensions
+            if getattr(extension, "collect_metrics", lambda _: True)(config)
+        ]
+        if not active_extensions:
+            return {}
+
+        refs = []
+        entries = []
+        for replica in self.replica_groups:
+            for engine in replica.engines:
+                if engine is None:
+                    continue
+                refs.append(engine.get_engine_metrics.remote())
+                entries.append((replica.worker_type, engine))
+
+        if not refs:
+            return {}
+
+        try:
+            results = ray.get(refs, timeout=timeout)
+        except Exception as exc:
+            logger.warning("Failed to collect rollout extension metrics: %s", exc)
+            return {}
+
+        raw: dict[str, dict] = {}
+        for i, ((worker_type, _), result) in enumerate(zip(entries, results, strict=True)):
+            raw[f"{worker_type}:{i}"] = {
+                "worker_type": worker_type,
+                "metrics": result or {},
+                "weight_version": weight_version,
+            }
+
+        worker_types = {key: entry["worker_type"] for key, entry in raw.items()}
+        metrics: dict[str, float] = {}
+        for extension in active_extensions:
+            try:
+                metrics.update(extension.step_metrics(raw, worker_types) or {})
+            except Exception:
+                logger.exception(
+                    "Rollout extension %s failed to parse metrics",
+                    type(extension).__name__,
+                )
+        return metrics
 
 
 def _publish_engines(replica_groups, new_engines_per_group, init_results) -> None:

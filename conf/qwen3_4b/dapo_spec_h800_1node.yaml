@@ -1,0 +1,26 @@
+# @package _global_
+# Qwen3-4B DAPO + EAGLE3 speculative decoding (P1: serving-only).
+#
+# Requires a Qwen3-4B-compatible EAGLE3 draft checkpoint. Download or train one,
+# then override `speculative.rollout.draft_model_path`:
+#
+#   bash examples/start.sh qwen3_4b/dapo_spec_h800_1node \
+#     hf_model_path=/root/Qwen3-4B \
+#     data_source.dataset.prompt_data_path=/root/DAPO-Math-17k-unique \
+#     speculative.rollout.draft_model_path=/root/Qwen3-4B-EAGLE3
+#
+# The draft stays frozen in P1; joint draft training is tracked in #105.
+defaults:
+  - dapo_h800_1node
+  - _self_
+
+speculative:
+  rollout:
+    algorithm: eagle3
+    draft_model_path: ???
+    num_steps: 3
+    eagle_topk: 1
+    num_draft_tokens: 4
+
+rollout:
+  extensions: [speculative]

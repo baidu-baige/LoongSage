@@ -564,4 +564,5 @@ Besides the presets used in the tasks above, `conf/` ships the following ready-t
 - Training algorithms (PG, GRPO, GSPO, ...) → [Training Algorithms](training-algorithms.md)
 - Checkpoint, load and export → [Model Checkpointing](model-checkpointing.md)
 - Online policy distillation (MOPD) → [Online Policy Distillation](on-policy-distillation.md)
+- Speculative decoding rollout acceleration → [Speculative Decoding](speculative-decoding.md)
 - Custom Agent / Reward / Sandbox → [Custom Agent](custom-agent.md) / [Custom Reward](custom-reward.md) / [Custom Sandbox](custom-sandbox.md)
