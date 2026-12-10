@@ -25,6 +25,8 @@ from coda.controller.train_manager import TrainManager
 from coda.controller.rollout_manager import RolloutManager
 from coda.controller.teacher_manager import TeacherManager
 from coda.controller.sft_sampler import SFTSampler, validate_config
+from coda.backends.rollout_extension import build_rollout_extensions
+from coda.backends.train_extension import build_train_extensions
 from coda.transfer_mesh import ChannelMeta
 from coda.utils.checkpoint_utils import get_tracker_file, resolve_dist_ckpt_dir, should_save
 from coda.utils.tracking import configure_tracking, time_marker, TimeMarkerAcc, track
@@ -127,7 +129,9 @@ class Trainer:
         self.rollout_sampler = None
         self.sft_sampler = SFTSampler(self.config, self.datasources) if self.is_sft else None
         if Mode(self.config.run_mode) not in (Mode.TRAIN_ONLY, Mode.SFT):
-            self.rollout_manager = RolloutManager(self.config, self.scheduler)
+            self.rollout_manager = RolloutManager(
+                self.config, self.scheduler, extensions=self.rollout_extensions
+            )
             self.rollout_sampler = RolloutSampler(self.config, self.datasources, agent_flow)
             self.channel_master_addr, self.channel_gloo_port = self.scheduler.get_gloo_master_address()
             self.rollout_manager.clear_num_new_engines()
@@ -207,6 +211,12 @@ class Trainer:
             )
 
         self._validate_read_only_ckpt_paths()
+        # Resolve rollout extensions before any GPU placement so unknown names,
+        # field errors, and known incompatibilities fail fast.
+        self.rollout_extensions = build_rollout_extensions(self.config)
+        # Train extensions are resolved in every TrainWorker as well; validating
+        # here turns a typo into a seconds-long failure instead of a GPU-hour one.
+        self.train_extensions = build_train_extensions(self.config)
 
     def _validate_read_only_ckpt_paths(self) -> None:
         """Fail fast on unusable ref / teacher dist checkpoint dirs.
@@ -332,6 +342,7 @@ class Trainer:
                 with TimeMarkerAcc(step=step) as timers:
                     with timers("rollout"):
                         groups = await self.rollout_sampler(step)
+                    self._track_extension_metrics(step, current_weight_version)
 
                     with timers("process_traj"):
                         refs = self._process_traj_for_train(
@@ -374,6 +385,7 @@ class Trainer:
             with time_marker("step", step=step):
                 with time_marker("rollout", step=step):
                     accepted_traj_group_list = await self.rollout_sampler(step)
+                self._track_extension_metrics(step, current_weight_version)
 
                 with time_marker("process_traj", step=step):
                     splited_batch_refs = self._process_traj_for_train(
@@ -413,6 +425,20 @@ class Trainer:
                     with time_marker("onload_rollout_kv", step=step):
                         self.rollout_manager.onload_kv()
                         self.rollout_manager.health_monitoring_resume()
+
+    def _track_extension_metrics(self, step: int, weight_version: int) -> None:
+        """Report rollout-extension metrics at the rollout/weight-version boundary."""
+        if self.rollout_manager is None:
+            return
+        try:
+            metrics = self.rollout_manager.get_extension_metrics(
+                weight_version=weight_version
+            )
+        except Exception:
+            logger.exception("Failed to collect rollout extension metrics at step %d", step)
+            return
+        if metrics:
+            track(metrics, step=step)
 
     def _sync_weights_after_train(self, step: int, current_weight_version: int) -> int:
         """Bump the weight version and push the new weights to the rollout engines."""
@@ -467,6 +493,7 @@ class Trainer:
                 # to disk so a downstream TRAIN_ONLY worker can consume it.
                 with time_marker("rollout", step=step):
                     accepted_traj_group_list = await self.rollout_sampler(step)
+                self._track_extension_metrics(step, current_weight_version)
 
                 with time_marker("process_traj", step=step):
                     self._process_traj_for_train(

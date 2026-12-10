@@ -162,6 +162,7 @@ class MegatronTrainWorker(TrainWorker):
         # Step 1: base class init (env vars, NCCL, Gloo)
         super().init(config, master_addr, master_port)
         configure_tracking(config)
+        self.train_extensions = self._build_train_extensions(config)
 
         # Forward-only: the worker never runs backward, so it is built without DDP
         # (no grad buffer) and without optimizer/scheduler.
@@ -238,6 +239,8 @@ class MegatronTrainWorker(TrainWorker):
             f"[Rank {self.rank}] Model created via Megatron-bridge "
             f"(forward_only={self._forward_only}, wrap_with_ddp={not self._forward_only})"
         )
+        for extension in self.train_extensions:
+            extension.build(self.model, config)
 
         # Steps 6-7: optimizer + LR scheduler (none in forward-only mode)
         if self._forward_only:
@@ -256,6 +259,10 @@ class MegatronTrainWorker(TrainWorker):
         self.offloaded = False
         self.params_offloaded = False
 
+    def _build_train_extensions(self, config):
+        """Role hook: the actor returns TrainExtension plugins; critic returns none."""
+        return []
+
     def _configure_provider(self, model_config) -> None:
         """Hook to adjust the model config before the model is built.
 
@@ -264,6 +271,8 @@ class MegatronTrainWorker(TrainWorker):
         Runs before the DDP grad buffers and the optimizer are built from the
         model's parameters. No-op by default.
         """
+        for extension in self.train_extensions:
+            extension.configure_model_config(self.config, model_config)
 
     def _build_optimizer(self):
         """Create the Megatron optimizer, register its training hooks, and the LR scheduler."""
