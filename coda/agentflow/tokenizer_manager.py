@@ -554,7 +554,9 @@ class BaseTokenizerManager(ABC):
         loss_mask: list[int] = []
         for index, turn in enumerate(turns):
             if turn[0].get("role") == "assistant":
-                turn_ids = self._tokenize_assistant_message(turn[0])
+                turn_ids = self._tokenize_direct_reply(turn[0], input_ids, loss_mask)
+                if turn_ids is None:
+                    turn_ids = self._tokenize_assistant_message(turn[0])
                 trained = 1
             else:
                 # A non-assistant turn followed by an assistant message ends with the generation prompt
@@ -607,6 +609,40 @@ class BaseTokenizerManager(ABC):
                 "drop it when thinking is disabled, provide it when thinking is enabled"
             )
         return input_ids[len(self.assistant_prefix) :]
+
+    def _tokenize_direct_reply(
+        self, message: dict[str, Any], context_ids: list[int], context_mask: list[int],
+    ) -> list[int] | None:
+        """Trained tokens of a reply without reasoning, swapping the appended prompt in place.
+
+        Qwen with ``enable_thinking: true`` merges the two newlines of the empty think
+        block into one token, so the prompt prefixes the reply as text but not as tokens.
+        Swaps the prompt appended to the context for the ``enable_thinking: false`` one and
+        returns the remaining tokens, or ``None`` when the message is not that case or the
+        swap is unsafe; the caller then falls back to ``_tokenize_assistant_message``.
+        """
+        if self.generation_prompt_kwargs.get("enable_thinking") is not True or message.get("reasoning_content"):
+            return None
+        reply = self._render([_EMPTY_USER, message])
+        if reply[: len(self.assistant_prefix)] == self.assistant_prefix:
+            return None
+        alternate = _ensure_token_list(self.tokenizer.apply_chat_template(
+            [_EMPTY_USER], tools=None, add_generation_prompt=True, tokenize=True,
+            **dict(self.generation_prompt_kwargs, enable_thinking=False),
+        ))
+        user = self._render([_EMPTY_USER])
+        suffix, replacement = self.assistant_prefix[len(user):], alternate[len(user):]
+        if not (
+            suffix and replacement and replacement != suffix
+            and alternate[: len(user)] == self.assistant_prefix[: len(user)]
+            and reply[: len(alternate)] == alternate
+            and context_ids[-len(suffix):] == suffix
+            and not any(context_mask[-len(suffix):])
+        ):
+            return None
+        context_ids[-len(suffix):] = replacement
+        context_mask[-len(suffix):] = [0] * len(replacement)
+        return reply[len(alternate):]
 
     @abstractmethod
     async def apply_chat_template(
