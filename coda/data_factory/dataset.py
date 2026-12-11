@@ -22,6 +22,7 @@ import logging
 import os
 import random
 import re
+from collections import deque
 
 try:
     import pyarrow.parquet as pq
@@ -46,6 +47,10 @@ def read_file(path, columns=None, batch_size=None):
 
     Supports an optional row-slice suffix in the path (see `_parse_generalized_path`), e.g.
         read_file("data.jsonl@[100:200]")  # rows 100–199
+
+    Negative bounds are relative to the end of the row stream, as in Python slices.
+    A negative start requires reading to the end and buffering up to abs(start) rows.
+    A negative stop with a non-negative start holds back the last abs(stop) rows.
 
     When *path* is a directory (e.g. the `--local-dir` of a `hf download`), every `.jsonl` and
     `.parquet` file below it is read in sorted path order and the rows are concatenated, so a
@@ -90,9 +95,34 @@ def read_file(path, columns=None, batch_size=None):
 
     if row_slice is not None:
         logger.info("read_file path=%s applying slice row_slice=%s", path, row_slice)
-        reader = itertools.islice(reader, row_slice.start, row_slice.stop, row_slice.step)
+        reader = _slice_rows(reader, row_slice)
 
     yield from reader
+
+
+def _slice_rows(reader, row_slice):
+    """Apply a unit-step Python slice without materializing the full row stream."""
+    start, stop = row_slice.start, row_slice.stop
+    if start is not None and start < 0:
+        tail = deque()
+        length = 0
+        for row in reader:
+            length += 1
+            tail.append(row)
+            if len(tail) > -start:
+                tail.popleft()
+
+        first, last, _ = row_slice.indices(length)
+        # The first retained row is max(0, length + start).
+        yield from itertools.islice(tail, max(0, last - first))
+    elif stop is not None and stop < 0:
+        tail = deque()
+        for row in itertools.islice(reader, start, None):
+            tail.append(row)
+            if len(tail) > -stop:
+                yield tail.popleft()
+    else:
+        yield from itertools.islice(reader, start, stop)
 
 
 def _list_dataset_files(root):
