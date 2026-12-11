@@ -646,6 +646,8 @@ class AgentFlow:
             try:
                 if agent is not None:
                     await agent.close()
+            except Exception as exc:
+                logger.warning("[%s] agent close failed: %s", traj.trajectory_id, exc, exc_info=True)
             finally:
                 if agent is not None:
                     result_sandbox_id = agent.sandbox_id

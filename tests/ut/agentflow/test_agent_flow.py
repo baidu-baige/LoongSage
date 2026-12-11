@@ -1510,6 +1510,21 @@ class TestExecuteMultiTurn:
 
         agent_instance.close.assert_awaited_once()
 
+    @pytest.mark.asyncio
+    async def test_agent_close_failure_keeps_reward_and_releases_sandbox(self, caplog):
+        af, traj = self._setup()
+        agent_instance = self._agent_completing(af, traj, Reward(final_reward=1.0))
+        agent_instance.close = AsyncMock(side_effect=RuntimeError("close failed"))
+        client = af.ds_sandbox_clients[0]
+        af._sandbox_ids[traj.trajectory_id] = "sandbox-existing"
+
+        reward = await af._execute_multi_turn(traj, 0)
+
+        assert reward.final_reward == 1.0
+        assert "close failed" in caplog.text
+        client.delete.assert_called_once_with("sandbox-existing")
+        assert traj.trajectory_id not in af._sandbox_ids
+
 
 # ---------------------------------------------------------------------------
 # _release_sandbox()
