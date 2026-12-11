@@ -327,7 +327,7 @@ def test_worker_loads_custom_extensions(monkeypatch):
     assert get_reward_class("countdown") is not None
 
 
-def test_dead_worker_is_replaced_only_once():
+def test_dead_worker_is_replaced_only_once(caplog):
     """All attempts in flight on a dead actor see RayActorError; one replacement."""
     async def scenario():
         pool = _bare_pool(1)
@@ -353,6 +353,12 @@ def test_dead_worker_is_replaced_only_once():
         assert pool._inflight == [0]
 
     asyncio.run(scenario())
+
+    replacement_logs = [
+        record for record in caplog.records
+        if record.name == "coda.agentflow.agent_worker" and "died, replacing it" in record.getMessage()
+    ]
+    assert len(replacement_logs) == 1
 
 
 def test_pool_hands_the_driver_run_id_to_every_worker(monkeypatch):

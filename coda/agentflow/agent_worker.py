@@ -252,11 +252,11 @@ class AgentWorkerPool:
                         logger.warning("[agent-worker] cleanup after cancel failed: %s", exc)
                 raise
             except ray.exceptions.RayActorError as exc:
-                logger.error("[agent-worker] worker %d died, replacing it: %s", index, exc)
                 # Every attempt in flight on that actor lands here. Replace it once:
                 # without this guard the others each build a replacement that is
                 # dropped right away, paying the actor startup cost for nothing.
                 if self._workers[index] is worker:
+                    logger.error("[agent-worker] worker %d died, replacing it: %s", index, exc)
                     self._workers[index] = self._new_worker()
                 return AttemptResult(sandbox_id=request.sandbox_id, error=f"agent worker died: {exc}")
         finally:
