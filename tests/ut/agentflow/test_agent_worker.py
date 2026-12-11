@@ -355,23 +355,26 @@ def test_dead_worker_is_replaced_only_once():
     asyncio.run(scenario())
 
 
-def test_pool_hands_the_driver_run_id_to_every_worker(monkeypatch):
+def test_pool_configures_worker_concurrency_and_run_id(monkeypatch):
     from coda.agentflow import agent_worker as mod
 
+    actor_options = {}
     seen = []
 
     class _WorkerCls:
         def options(self, **kwargs):
+            actor_options.update(kwargs)
             return self
 
         def remote(self, ds_configs, max_concurrency, run_id):
-            seen.append(run_id)
+            seen.append((max_concurrency, run_id))
 
     monkeypatch.setattr(ray, "remote", lambda cls: _WorkerCls())
 
     mod.AgentWorkerPool(ds_configs={}, num_workers=2, max_concurrency=4)
 
-    assert seen == [mod.RUN_ID, mod.RUN_ID]
+    assert actor_options.get("max_concurrency") == 4
+    assert seen == [(4, mod.RUN_ID)] * 2
 
 
 def test_forwarded_env_forwards_only_pythonpath(monkeypatch):

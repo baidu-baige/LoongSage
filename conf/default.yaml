@@ -148,7 +148,7 @@ agentflow:
   # doing it in the driver process caps rollout throughput however many trajectories
   # are in flight. Set 0 to keep agents in the driver process.
   agent_workers: 8
-  # Thread-pool size inside one agent worker; bounds the trajectories it runs at once.
+  # Per Ray actor: max concurrent attempts, and size of its default executor (asyncio.to_thread).
   agent_worker_max_concurrency: 512
   router:
     ip: "" # When empty (default), the router auto-resolves to the local machine's routable IP at runtime.

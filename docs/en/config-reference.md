@@ -162,6 +162,8 @@ Agent-side Router and tokenizer settings, plus framework-level trajectory dumpin
 | --- | --- | --- | --- |
 | `agentflow.dump_trajectory_path` | `""` | When non-empty, dump every trajectory to this directory for later replay / analysis. Data sources with `reward.group_rm` also append group scores to `group_rm.jsonl` — see [Group Reward](custom-reward.md). | — |
 | `agentflow.sandbox_cleanup_timeout_seconds` | `60` | Max seconds spent deleting live sandboxes (including ones still being created) when the trainer exits: normal end, crash, or SIGTERM/SIGINT. They are deleted in bulk by this run's label (`loongsage.sandbox/run-id=<id>`, logged at startup); if the timeout is hit, clean up by hand with that label. | — |
+| `agentflow.agent_workers` | `8` | Number of Ray actors that run multi-turn agent attempts. | Set to `0` to run agents in the driver. Single-turn rollouts skip the pool. |
+| `agentflow.agent_worker_max_concurrency` | `512` | Maximum number of attempts each actor can run concurrently. The same value sets the size of its default executor, which `asyncio.to_thread` uses. | Use a positive integer. Ignored when `agent_workers` is `0`. |
 | `agentflow.router.ip` | `""` | Router listen IP. Empty means auto-resolve to the local routable IP at runtime. | Usually no manual configuration needed. |
 | `agentflow.router.port` | `0` | Router listen port. `0` means pick a free port at runtime. | — |
 | `agentflow.router.accumulate_reasoning` | `true` | Accumulate reasoning tokens into the context across multi-turn dialogues. | If disabled, reasoning content only affects the current turn. |
