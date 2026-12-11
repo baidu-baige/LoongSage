@@ -337,7 +337,7 @@ tail -f log/trainer_*.log
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `data_source` / `data_sources` | `[${data_source}]` | 单个数据源模板 / 实际使用的数据源列表 |
-| `data_source.dataset.prompt_data_path` | 必填 | prompt 数据文件或目录，支持 `@[start:stop]` 切片 |
+| `data_source.dataset.prompt_data_path` | 必填 | prompt 数据文件或目录，支持 `@[start:stop]` 切片（如 `@[-100:]` 读取最后 100 行） |
 | `data_source.dataset.input_key` / `label_key` | 必填 | 数据集的 prompt / 标签列名 |
 | `data_source.num_prompts_per_step` | `64` | 每 step 每个数据源派发的 prompt 组数 |
 | `data_source.num_trajectories_per_prompt` | `8` | 每个 prompt 组采样的轨迹条数 |
