@@ -285,6 +285,48 @@ class TestFetchPrompts(unittest.TestCase):
         ds._build_trajectory_groups(prompts)  # prompt_index becomes 3
         self.assertEqual(ds.prompt_index, 3)
 
+    def test_request_larger_than_two_epochs_returns_requested_count(self):
+        ds = self._ds(3)
+        result = ds._fetch_prompts(7)   # epoch 0 + epoch 1 + 1 of epoch 2
+        self.assertEqual(len(result), 7)
+        self.assertEqual(ds.epoch_id, 2)
+        self.assertEqual(ds.prompt_offset, 1)
+
+    def test_short_tail_plus_full_epoch_still_returns_requested_count(self):
+        ds = self._ds(3)
+        ds._fetch_prompts(2)            # consume 2; 1 left in epoch 0
+        result = ds._fetch_prompts(5)   # 1 tail + 3 of epoch 1 + 1 of epoch 2
+        self.assertEqual(len(result), 5)
+        self.assertEqual(ds.epoch_id, 2)
+        self.assertEqual(ds.prompt_offset, 1)
+
+    def test_epoch_prefixes_follow_each_wrap(self):
+        ds = self._ds(3)
+        result = ds._fetch_prompts(7)
+        epochs = [prompt.prompt_id.split("_")[0] for prompt in result]
+        self.assertEqual(epochs, ["epoch0"] * 3 + ["epoch1"] * 3 + ["epoch2"])
+
+    def test_each_wrap_reshuffles(self):
+        ds = self._ds(3, shuffle=True)
+        with patch.object(ds.dataset, "shuffle") as mock_shuffle:
+            ds._fetch_prompts(7)
+        self.assertEqual(mock_shuffle.call_args_list, [call(1), call(2)])
+
+    def test_next_fetch_after_multi_epoch_request_wraps_again(self):
+        ds = self._ds(3)
+        ds._fetch_prompts(7)            # offset = 1 in epoch 2
+        result = ds._fetch_prompts(3)   # 2 tail(epoch2) + 1 head(epoch3)
+        self.assertEqual(len(result), 3)
+        self.assertEqual(ds.epoch_id, 3)
+        self.assertIn("epoch3", result[2].prompt_id)
+
+    def test_ids_stay_unique_when_one_request_repeats_the_dataset(self):
+        ds = self._ds(3, n_trajs=2)
+        groups = ds.get(7)
+        self.assertEqual(len(groups), 7)
+        trajectory_ids = [t.trajectory_id for g in groups for t in g.trajectories]
+        self.assertEqual(len(set(trajectory_ids)), 14)
+
 
 # ===========================================================================
 # RolloutDataSource._assign_prompt_and_trajectory_id_prefix
