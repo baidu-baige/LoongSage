@@ -327,6 +327,15 @@ class TestFetchPrompts(unittest.TestCase):
         trajectory_ids = [t.trajectory_id for g in groups for t in g.trajectories]
         self.assertEqual(len(set(trajectory_ids)), 14)
 
+    def test_empty_dataset_raises_instead_of_returning_short(self):
+        ds = self._ds(0)
+        with self.assertRaisesRegex(ValueError, "dataset is empty"):
+            ds._fetch_prompts(2)
+
+    def test_empty_dataset_zero_request_returns_empty(self):
+        ds = self._ds(0)
+        self.assertEqual(ds._fetch_prompts(0), [])
+
 
 # ===========================================================================
 # RolloutDataSource._assign_prompt_and_trajectory_id_prefix
