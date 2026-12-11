@@ -24,10 +24,6 @@ class RolloutWorker(ABC):
         """runtime env"""
         return {}
 
-    def get_node_ip(self):
-        """IP of the node this actor landed on."""
-        return ray.util.get_node_ip_address()
-
     def get_ip_port(self, base_port=15000, consecutive=1):
         """Discover ip and free port."""
         return ray.util.get_node_ip_address(), find_available_port(base_port, consecutive)

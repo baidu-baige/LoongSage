@@ -3,11 +3,11 @@
 Engine counts and GPU footprints are derived here so the rollout manager, the
 trainer's gloo ring and the resource scheduler cannot drift apart.
 
-A replica group is sized either by its node allotment (``num_nodes``, the GPU
-budget being ``num_nodes * rollout.num_gpus_per_node``) or, when
-``num_replicas`` is set, by an explicit replica count. The explicit form is
-needed whenever a group should get fewer GPUs than one whole node, e.g. prefill
-and decode sharing a single 8-GPU node with ``num_gpus_per_replica: 4``.
+A replica group's GPU budget is ``num_nodes * rollout.num_gpus_per_node``;
+``num_gpus_per_node`` also acts as the virtual-node granularity, so groups
+sharing a physical node just use a smaller virtual node, e.g. prefill and
+decode splitting one 8-GPU machine via ``num_gpus_per_node: 4`` and each
+setting ``num_nodes: 1``.
 """
 
 
@@ -28,9 +28,6 @@ def num_engines(replica_cfg, num_gpus_per_node: int) -> int:
     contributes N engines.
     """
     num_gpus_per_replica = int(replica_cfg.num_gpus_per_replica)
-    num_replicas = replica_cfg.get("num_replicas")
-    if num_replicas:
-        return int(num_replicas) * nodes_per_engine(num_gpus_per_replica, num_gpus_per_node)
     return (
         int(replica_cfg.num_nodes)
         * int(num_gpus_per_node)

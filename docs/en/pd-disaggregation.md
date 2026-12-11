@@ -6,31 +6,30 @@ The default configuration enables only the `regular` group, where each engine ha
 
 ## 1. Enabling It
 
-Turn off `regular` and give GPUs to both `prefill` and `decode`. The example below places one TP4 prefill and one TP4 decode on a single 8-GPU node:
+Turn off `regular` and give GPUs to both `prefill` and `decode`. The example below treats a single 8-GPU node as two 4-GPU virtual nodes, placing one TP4 prefill and one TP4 decode on it:
 
 ```yaml
 rollout:
-  num_gpus_per_node: 8
+  num_gpus_per_node: 4   # treat the physical node as 4-GPU virtual nodes
   sglang_replicas:
     regular:
       num_nodes: 0
     prefill:
-      num_replicas: 1
+      num_nodes: 1
       num_gpus_per_replica: 4
     decode:
-      num_replicas: 1
+      num_nodes: 1
       num_gpus_per_replica: 4
 ```
 
-When both groups need whole nodes, `num_nodes` alone is enough, e.g. `prefill.num_nodes: 1` and `decode.num_nodes: 2`.
+When both groups each occupy dedicated nodes, use `num_gpus_per_node: 8` with the matching `num_nodes`, e.g. `prefill.num_nodes: 1` and `decode.num_nodes: 2`.
 
 ## 2. Key Parameters
 
 | Parameter | Default | Description | Constraints / advice |
 | --- | --- | --- | --- |
 | `rollout.sglang_replicas.regular.num_nodes` | `1` | Nodes allotted to the regular group. | Must be `0` under PD, otherwise startup fails. |
-| `rollout.sglang_replicas.{prefill,decode}.num_nodes` | `0` | Nodes allotted to each group; the GPU budget is `num_nodes × rollout.num_gpus_per_node`. | Both groups need replicas; enabling only one fails at startup. |
-| `rollout.sglang_replicas.{prefill,decode}.num_replicas` | `null` | Explicit replica count; overrides `num_nodes` when set. | Required when a group needs fewer GPUs than one whole node. |
+| `rollout.sglang_replicas.{prefill,decode}.num_nodes` | `0` | Nodes allotted to each group; the GPU budget is `num_nodes × rollout.num_gpus_per_node`. To share a physical node, set `rollout.num_gpus_per_node` to the per-group GPU budget and give each group `num_nodes: 1`. | Both groups need replicas; enabling only one fails at startup. |
 | `rollout.sglang_replicas.{prefill,decode}.num_gpus_per_replica` | `8` | GPUs per replica; the two groups may differ. | Must equal the group's `tp_size × pp_size`, otherwise weight-sync ranks are misaligned. |
 | `rollout.sglang_replicas.{prefill,decode}.sglang_args` | `{disable_cuda_graph: false}` for decode | Overrides `rollout.sglang_args` for that group only. | CUDA graph is on for decode by default. |
 | `rollout.sglang_args.disaggregation_ib_device` | unset | RDMA NICs used to transfer the KV cache. | Resolved automatically when unset, see Section 4. |
@@ -76,14 +75,14 @@ mooncake reads the GID index from the environment only. Before starting SGLang, 
 
 With `trainer.use_rollout_routing_replay` on, the expert routing of one record under PD is stitched from both halves: prefill returns the prompt range `[start_len, prompt_len)`, and decode returns only the generated range `[prompt_len, seqlen - 1)`. The Router injects `routed_experts_start_len` into the decode request so decode does not transfer the prompt range again.
 
-The KV transfer moves cache contents only, so decode has no routing record for the prompt range, which must therefore come from prefill. R3 under PD requires SGLang 0.5.23 with `docker/patch/sglang-0.5.23.patch` applied.
+The KV transfer moves cache contents only, so decode has no routing record for the prompt range, which must therefore come from prefill. R3 under PD requires an SGLang build with `docker/patch/sglang-b7b58a5153.patch` applied; the image built by the repository's Dockerfile already includes it.
 
-`trainer.routed_experts_dtype` applies to both halves; under `auto`, each half is decoded with the dtype it reports in `meta_info.routed_experts_dtype`.
+The wire encoding of the returned routed expert ids is chosen by the engine from the model's expert count (`uint8` for up to 256 experts, `int16` for up to 32768, otherwise `int32`) and needs no configuration. Each half reports the dtype it used in `meta_info.routed_experts_dtype`, and the Router decodes each half with the reported dtype.
 
 ## 6. Notes
 
 - **Incompatible with the Rust server**: with `rollout.env_vars.SGLANG_RUST_SERVER` true, SGLang requires the bootstrap port to equal the HTTP port, while the framework always uses `port + 2`, so PD disaggregation fails right at startup.
 - **Prefill failure**: when prefill returns a non-2xx status or the request raises, the Router tells decode to abort and returns 502 `Prefill worker failed` to the agent. A decode request error (including timeouts) also returns 502.
-- **Removing a prefill engine**: an engine calls `exclude_worker` when it shuts down. Excluding a prefill also aborts the decode half of every session pinned to it; otherwise decode would keep waiting for the KV cache until SGLang's `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` (300 seconds by default).
+- **Removing a prefill engine**: when a health check finds an engine faulty and removes it, the framework calls the Router's `remove_worker`. Removing a prefill also aborts the decode half of every session pinned to it; otherwise decode would keep waiting for the KV cache until SGLang's `SGLANG_DISAGGREGATION_WAITING_TIMEOUT` (300 seconds by default).
 - **Aborting one attempt**: `abort_session` aborts decode first, then prefill; if either fails it returns 503 and keeps the session's binding.
 - **Tune the load thresholds separately**: a request holds one prefill slot and one decode slot at the same time and releases both only when the whole request finishes, so the difference in in-flight counts comes from the ratio of slots in the two pools; with 1P:3D, for example, one prefill slot carries about 3 times the requests of one decode slot. The benefit of stickiness also differs. In multi-turn agent workloads the context grows every turn, and sticking to the same prefill reuses its prefix cache and skips most of the prompt computation. Decode has no radix cache by default (`disaggregation_decode_enable_radix_cache: false`) and receives the full KV cache from prefill every turn, so stickiness gains almost nothing and its threshold can be lower for better balance. With that switch on, decode first matches the prefix locally and prefill transfers only the missed part, so sticking to the same decode avoids re-transferring the prefix, and the decode threshold should be raised accordingly.

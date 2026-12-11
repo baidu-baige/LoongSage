@@ -131,13 +131,10 @@ Controls the SGLang inference cluster, the sampler, filters and eval.
 | Field | Default | Description | Constraints |
 | --- | --- | --- | --- |
 | `sglang_replicas.regular.num_nodes` | `1` | Nodes allotted to the regular group. The GPU budget is `num_nodes × rollout.num_gpus_per_node`, and the replica count follows from dividing it by `num_gpus_per_replica`. | Mutually exclusive with `prefill` / `decode`. |
-| `sglang_replicas.regular.num_replicas` | `null` | Explicit replica count; overrides `num_nodes` when set. | Required whenever a group needs fewer GPUs than a whole node (e.g. prefill and decode sharing one 8-GPU node, 4 each). |
 | `sglang_replicas.regular.num_gpus_per_replica` | `8` | GPUs per regular replica. | Must divide evenly against `rollout.num_gpus_per_node` or span nodes cleanly. |
-| `sglang_replicas.prefill.num_nodes` | `0` | Nodes allotted to the dedicated prefill group. | PD disaggregation is enabled only when this and `decode` are both above `0`. |
-| `sglang_replicas.prefill.num_replicas` | `null` | Explicit prefill replica count; overrides `num_nodes` when set. |  |
+| `sglang_replicas.prefill.num_nodes` | `0` | Nodes allotted to the dedicated prefill group. To share a physical node, set `rollout.num_gpus_per_node` to the per-group GPU budget and give each group `num_nodes: 1`. | PD disaggregation is enabled only when this and `decode` are both above `0`. |
 | `sglang_replicas.prefill.num_gpus_per_replica` | `8` | GPUs per prefill replica. |  |
 | `sglang_replicas.decode.num_nodes` | `0` | Nodes allotted to the dedicated decode group. |  |
-| `sglang_replicas.decode.num_replicas` | `null` | Explicit decode replica count; overrides `num_nodes` when set. |  |
 | `sglang_replicas.decode.num_gpus_per_replica` | `8` | GPUs per decode replica. |  |
 | `sglang_replicas.decode.sglang_args` | `{disable_cuda_graph: false}` | Overrides `rollout.sglang_args` for the decode replica (decode usually wants CUDA graph on). | Only affects the decode replica. |
 
@@ -349,7 +346,6 @@ The `trainer` node controls batch organization, precision, timeouts and checkpoi
 | `trainer.num_gpus_per_node` | `8` | GPUs per training node. | Same as above; participates in `dp_size`. |
 | `trainer.use_rollout_log_probs` | `false` | Use `rollout_log_probs` returned by the inference engine instead of re-computing `old_log_probs` on the training side. | Mutually exclusive with IS correction and M2PO. |
 | `trainer.use_rollout_routing_replay` | `false` | Replay MoE routing recorded on the inference side. | Used to align rollout / training MoE routing. |
-| `trainer.routed_experts_dtype` | `auto` | Wire encoding of the returned routed expert ids: `auto` / `int32` / `int16` / `uint8`. `auto` lets the engine pick the narrowest lossless dtype for its expert count (≤256 → uint8, ≤32768 → int16, else int32); the router decodes using `meta_info.routed_experts_dtype` (falling back to int32 for old engines). | An explicit narrow dtype fails at engine startup when the model's ids would overflow; prefill and decode must agree under PD. |
 | `trainer.use_fp32_lm_head` | `false` | Compute the LM head in FP32. | Enable in precision-sensitive settings. |
 | `trainer.forward_only` | `false` | Run the train workers forward-only: no DDP wrapper (no gradient buffer) and no optimizer / LR scheduler. The workers only hold the weights and sync them to the rollout engines. Each step still recomputes `old_log_probs` and reports the forward-side metrics such as IS / k3, but runs no backward pass and no update. Use it for runs that only measure train-inference consistency or only sample; it saves the memory of the gradient buffer and optimizer state. | Forced to `true` when `run_mode: rollout-only`, which also sets `critic.enable` to `false`. Cannot be combined with `critic.enable`, otherwise startup fails. Weights never change, so saving is not supported: with this on, `trainer.save_freq` must be `<= 0`, otherwise startup fails. Must be `false` for any run that trains. |
 | `trainer.temperature` | `1.0` | Sampling temperature. Eval rounds use `rollout.eval.temperature` instead when it is not `null`. | Router owns this value; `completion_params.temperature` is ignored. |

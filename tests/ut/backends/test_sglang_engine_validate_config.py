@@ -158,36 +158,36 @@ class TestParallelismSelfConsistency:
 class TestGroupEnablement:
     """A group counts as enabled by its engine count, not by ``num_nodes`` alone."""
 
-    def test_num_replicas_enables_a_sub_node_group(self):
-        """prefill/decode sharing one node: num_nodes=0 but num_replicas=1 each."""
+    def test_sub_node_group_via_num_gpus_per_node(self):
+        """prefill/decode sharing one node: set num_gpus_per_node=4, num_nodes=1 each."""
         replicas = {
-            "regular": {"num_nodes": 0, "num_gpus_per_replica": 8},
-            "prefill": {"num_nodes": 0, "num_replicas": 1, "num_gpus_per_replica": 4},
-            "decode": {"num_nodes": 0, "num_replicas": 1, "num_gpus_per_replica": 4},
+            "regular": {"num_nodes": 0, "num_gpus_per_replica": 4},
+            "prefill": {"num_nodes": 1, "num_gpus_per_replica": 4},
+            "decode": {"num_nodes": 1, "num_gpus_per_replica": 4},
         }
-        assert SglangEngine.validate_config(make_config(replicas=replicas))
+        assert SglangEngine.validate_config(make_config(replicas=replicas, num_gpus_per_node=4))
 
-    def test_num_replicas_group_is_validated(self):
-        """Enabled via num_replicas, so its tp/pp mismatch must still be caught."""
+    def test_sub_node_group_is_validated(self):
+        """Enabled via num_nodes, so its tp/pp mismatch must still be caught."""
         replicas = {
-            "regular": {"num_nodes": 0, "num_gpus_per_replica": 8},
-            "prefill": {"num_nodes": 0, "num_replicas": 1, "num_gpus_per_replica": 4},
+            "regular": {"num_nodes": 0, "num_gpus_per_replica": 4},
+            "prefill": {"num_nodes": 1, "num_gpus_per_replica": 4},
             "decode": {
-                "num_nodes": 0, "num_replicas": 1, "num_gpus_per_replica": 4,
+                "num_nodes": 1, "num_gpus_per_replica": 4,
                 "sglang_args": {"tp_size": 8},
             },
         }
         with pytest.raises(AssertionError, match="must equal num_gpus_per_replica"):
-            SglangEngine.validate_config(make_config(replicas=replicas))
+            SglangEngine.validate_config(make_config(replicas=replicas, num_gpus_per_node=4))
 
-    def test_num_replicas_regular_excludes_pd(self):
+    def test_regular_with_engines_excludes_pd(self):
         replicas = {
-            "regular": {"num_nodes": 0, "num_replicas": 1, "num_gpus_per_replica": 4},
-            "prefill": {"num_nodes": 0, "num_replicas": 1, "num_gpus_per_replica": 4},
+            "regular": {"num_nodes": 1, "num_gpus_per_replica": 4},
+            "prefill": {"num_nodes": 1, "num_gpus_per_replica": 4},
             "decode": {"num_nodes": 0, "num_gpus_per_replica": 4},
         }
         with pytest.raises(AssertionError, match="mutually exclusive"):
-            SglangEngine.validate_config(make_config(replicas=replicas))
+            SglangEngine.validate_config(make_config(replicas=replicas, num_gpus_per_node=4))
 
 
 class TestRustServerExclusion:

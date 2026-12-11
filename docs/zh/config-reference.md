@@ -131,13 +131,10 @@ Sandbox 后端配置属于数据源，可在单数据源模板 `data_source.sand
 | 参数 | 默认 | 说明 | 约束 |
 | --- | --- | --- | --- |
 | `sglang_replicas.regular.num_nodes` | `1` | 分配给 regular 组的节点数，GPU 预算为 `num_nodes × rollout.num_gpus_per_node`，replica 数由预算除以 `num_gpus_per_replica` 得出。 | 与 `prefill` / `decode` 二者互斥使用。 |
-| `sglang_replicas.regular.num_replicas` | `null` | 显式指定 replica 数量，设置后覆盖 `num_nodes`。 | 当某组需要的 GPU 少于一个整节点时必须使用（例如 prefill 与 decode 共享一个 8 卡节点，各占 4 卡）。 |
 | `sglang_replicas.regular.num_gpus_per_replica` | `8` | 单个 regular replica 使用的 GPU 数。 | 需能被 `rollout.num_gpus_per_node` 整除或跨节点排布。 |
-| `sglang_replicas.prefill.num_nodes` | `0` | 分配给 prefill 组的节点数。 | 与 `decode` 同时大于 `0` 才启用 PD 分离。 |
-| `sglang_replicas.prefill.num_replicas` | `null` | 显式指定 prefill replica 数量，设置后覆盖 `num_nodes`。 |  |
+| `sglang_replicas.prefill.num_nodes` | `0` | 分配给 prefill 组的节点数。共享物理节点时，把 `rollout.num_gpus_per_node` 设为每组 GPU 配额，两组各设 `num_nodes: 1`。 | 与 `decode` 同时大于 `0` 才启用 PD 分离。 |
 | `sglang_replicas.prefill.num_gpus_per_replica` | `8` | 单个 prefill replica 的 GPU 数。 |  |
 | `sglang_replicas.decode.num_nodes` | `0` | 分配给 decode 组的节点数。 |  |
-| `sglang_replicas.decode.num_replicas` | `null` | 显式指定 decode replica 数量，设置后覆盖 `num_nodes`。 |  |
 | `sglang_replicas.decode.num_gpus_per_replica` | `8` | 单个 decode replica 的 GPU 数。 |  |
 | `sglang_replicas.decode.sglang_args` | `{disable_cuda_graph: false}` | 为 decode replica 覆盖 `rollout.sglang_args`（decode 通常需要开启 CUDA graph）。 | 只影响 decode replica。 |
 
@@ -355,7 +352,6 @@ OPD（On-Policy Distillation）在 RL 流程中额外挂载若干 teacher 模型
 | `trainer.num_gpus_per_node` | `8` | 单节点训练 GPU 数。 | 同上，参与 `dp_size` 计算。 |
 | `trainer.use_rollout_log_probs` | `false` | 使用推理引擎返回的 `rollout_log_probs` 替代训练侧重算的 `old_log_probs`。 | 与 IS correction、M2PO 互斥。 |
 | `trainer.use_rollout_routing_replay` | `false` | 使用推理端记录的 MoE routing 结果做 replay。 | 用于对齐推理/训练 MoE 路由。 |
-| `trainer.routed_experts_dtype` | `auto` | 回传的 routed expert id 在链路上的编码类型：`auto` / `int32` / `int16` / `uint8`。`auto` 由引擎按专家数选最窄的无损类型（≤256 → uint8，≤32768 → int16，否则 int32），router 按响应里的 `meta_info.routed_experts_dtype` 解码（老引擎无此字段时回退 int32）。 | 显式指定窄类型时，若模型的 id 会溢出引擎启动即报错；PD 下 prefill/decode 两侧必须一致。 |
 | `trainer.use_fp32_lm_head` | `false` | LM head 是否使用 FP32 计算。 | 数值敏感场景可开启。 |
 | `trainer.forward_only` | `false` | 训练 worker 只做前向：不包 DDP（不分配梯度 buffer），也不构建 optimizer / LR scheduler。worker 只持有权重并同步给 rollout 引擎，每步仍重算 `old_log_probs` 并上报 IS / k3 等前向指标，但不做反向和参数更新。适合只评估训推一致性或只采样的场景，可省下梯度 buffer 与优化器状态的显存。 | `run_mode: rollout-only` 时自动置为 `true`，同时把 `critic.enable` 置为 `false`。不能与 `critic.enable` 同时开启，否则启动报错。权重从不更新，因此不支持保存：开启时需 `trainer.save_freq <= 0`，否则启动报错。任何需要训练的任务都必须为 `false`。 |
 | `trainer.temperature` | `1.0` | 采样温度。eval 轮次在 `rollout.eval.temperature` 非 `null` 时改用后者。 | 由 Router 管理，`completion_params.temperature` 不生效。 |

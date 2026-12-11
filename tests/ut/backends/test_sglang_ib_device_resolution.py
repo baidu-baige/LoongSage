@@ -204,7 +204,6 @@ class TestComputeServerArgsWiring:
                 "trainer": {
                     "use_rollout_routing_replay": False,
                     "use_fp32_lm_head": False,
-                    "routed_experts_dtype": "auto",
                 },
             }
         )

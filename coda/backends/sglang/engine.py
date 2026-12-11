@@ -453,7 +453,6 @@ def _compute_server_args(
         # always enable draft weights cpu backup so that we run training without mtp weights.
         "enable_draft_weights_cpu_backup": True,
         "enable_return_routed_experts": config.trainer.use_rollout_routing_replay,
-        "routed_experts_dtype": config.trainer.routed_experts_dtype,
         "enable_fp32_lm_head": config.trainer.use_fp32_lm_head,
         "dtype": "auto",
         "enable_multimodal": config.multimodal.enable,

@@ -257,7 +257,8 @@ def _allocate_rollout_engine_addr_and_ports(
     # engines sharing a node get disjoint port blocks before any of them binds.
     next_port_by_host: dict[str, int] = {}
     for rank, engine in rollout_engines:
-        host = ray.get(engine.get_node_ip.remote())
+        # consecutive=0 returns the IP without scanning for a free port.
+        host, _ = ray.get(engine.get_ip_port.remote(base_port, 0))
         _, port = ray.get(engine.get_ip_port.remote(next_port_by_host.get(host, base_port), 4))
         next_port_by_host[host] = port + 100
         # A multi-node replica's first rank hosts dist_init; the rest join it. The

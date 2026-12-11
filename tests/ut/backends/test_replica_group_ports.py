@@ -96,8 +96,9 @@ def test_group_starting_mid_node_gets_each_engines_own_host():
 
     assert sorted(out) == [1, 2, 3]
     assert [out[r]["host"] for r in (1, 2, 3)] == ["n0", "n1", "n1"]
-    # Every engine is probed by itself, never on behalf of a neighbour.
-    assert all(len(e.probes) == 1 for _, e in engines)
+    # Every engine is probed twice: one zero-consecutive IP probe (no port scanned),
+    # then one real 4-port allocation. Never probed on behalf of a neighbour.
+    assert all(len(e.probes) == 2 for _, e in engines)
     # Same-host engines get disjoint 4-port blocks.
     assert out[3]["port"] >= out[2]["port"] + 4
     # First engine on each host starts from the group's base.

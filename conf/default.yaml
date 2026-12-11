@@ -113,21 +113,17 @@ rollout:
     disable_custom_all_reduce: true
     load_format: dummy #  dummy/auto
   sglang_replicas:
-    # Each group is sized by ``num_nodes`` (GPU budget = num_nodes *
-    # rollout.num_gpus_per_node) unless ``num_replicas`` is set, which pins the
-    # replica count directly. Use ``num_replicas`` when a group needs less than
-    # a whole node, e.g. prefill and decode sharing one 8-GPU node.
+    # Each group's GPU budget is num_nodes * rollout.num_gpus_per_node.
+    # To share a physical node between prefill and decode, set num_gpus_per_node
+    # to the per-group GPU count and give each group num_nodes: 1.
     regular:
       num_nodes: 1                # Number of nodes allotted to this replica group.
-      num_replicas: null          # Explicit replica count; overrides num_nodes.
       num_gpus_per_replica: 8     # Total number of GPUs for per replica.
     prefill:
       num_nodes: 0                # Number of nodes allotted to this replica group.
-      num_replicas: null          # Explicit replica count; overrides num_nodes.
       num_gpus_per_replica: 8     # Total number of GPUs for per replica.
     decode:
       num_nodes: 0                # Number of nodes allotted to this replica group.
-      num_replicas: null          # Explicit replica count; overrides num_nodes.
       num_gpus_per_replica: 8     # Total number of GPUs for per replica.
       sglang_args:                # override rollout.sglang_args
         disable_cuda_graph: false
@@ -364,11 +360,6 @@ trainer:
   num_gpus_per_node: 8
   use_rollout_log_probs: false
   use_rollout_routing_replay: false
-  # Wire dtype of returned routed expert ids: auto|int32|int16|uint8.
-  # `auto` lets the engine pick the narrowest lossless integer for its expert
-  # count (uint8 <= 256, int16 <= 32768, else int32); the router follows the
-  # dtype advertised in meta_info.routed_experts_dtype (int32 for old engines).
-  routed_experts_dtype: auto
   use_fp32_lm_head: false
   # Forward-only train worker: skip DDP (no grad buffer) and the optimizer/scheduler.
   # The worker only holds weights and syncs them to the rollout engines, so it never

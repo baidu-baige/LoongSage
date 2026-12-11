@@ -6,31 +6,30 @@ PD 分离（Prefill-Decode Disaggregation）把一次生成拆成两个阶段，
 
 ## 1.开启方式
 
-把 `regular` 关掉，同时为 `prefill` 与 `decode` 分配 GPU。下例在一个 8 卡节点上放 1 个 TP4 的 prefill 和 1 个 TP4 的 decode：
+把 `regular` 关掉，同时为 `prefill` 与 `decode` 分配 GPU。下例把一个 8 卡节点当作两个 4 卡虚拟节点，各放 1 个 TP4 的 prefill 和 1 个 TP4 的 decode：
 
 ```yaml
 rollout:
-  num_gpus_per_node: 8
+  num_gpus_per_node: 4   # 把物理节点拆成 4 卡的虚拟节点
   sglang_replicas:
     regular:
       num_nodes: 0
     prefill:
-      num_replicas: 1
+      num_nodes: 1
       num_gpus_per_replica: 4
     decode:
-      num_replicas: 1
+      num_nodes: 1
       num_gpus_per_replica: 4
 ```
 
-两组需要的 GPU 都是整节点时，也可以只用 `num_nodes` 分配，例如 `prefill.num_nodes: 1`、`decode.num_nodes: 2`。
+两组独占不同节点时，直接用 `num_gpus_per_node: 8` 和对应的 `num_nodes` 分配，例如 `prefill.num_nodes: 1`、`decode.num_nodes: 2`。
 
 ## 2.关键参数
 
 | 参数 | 默认值 | 说明 | 约束或建议 |
 | --- | --- | --- | --- |
 | `rollout.sglang_replicas.regular.num_nodes` | `1` | regular 组的节点数。 | PD 分离时必须为 `0`，否则启动时报错。 |
-| `rollout.sglang_replicas.{prefill,decode}.num_nodes` | `0` | 两组各自的节点数，GPU 预算为 `num_nodes × rollout.num_gpus_per_node`。 | 两组都要有 replica，只开一组会在启动时报错。 |
-| `rollout.sglang_replicas.{prefill,decode}.num_replicas` | `null` | 显式指定 replica 数，设置后覆盖 `num_nodes`。 | 某组需要的 GPU 少于一个整节点时必须使用。 |
+| `rollout.sglang_replicas.{prefill,decode}.num_nodes` | `0` | 两组各自的节点数，GPU 预算为 `num_nodes × rollout.num_gpus_per_node`。共享物理节点时，把 `rollout.num_gpus_per_node` 设为每组的 GPU 配额，两组各设 `num_nodes: 1`。 | 两组都要有 replica，只开一组会在启动时报错。 |
 | `rollout.sglang_replicas.{prefill,decode}.num_gpus_per_replica` | `8` | 单个 replica 的 GPU 数，两组可以不同。 | 必须等于该组 `tp_size × pp_size`，否则权重同步的 rank 会错位。 |
 | `rollout.sglang_replicas.{prefill,decode}.sglang_args` | decode 为 `{disable_cuda_graph: false}` | 覆盖 `rollout.sglang_args`，只作用于该组。 | decode 默认开启 CUDA graph。 |
 | `rollout.sglang_args.disaggregation_ib_device` | 未设置 | 传输 KV cache 使用的 RDMA 网卡。 | 未设置时自动解析，见第 4 节。 |
@@ -76,14 +75,14 @@ mooncake 只从环境变量读取 GID index。引擎启动 SGLang 前，会把 `
 
 开启 `trainer.use_rollout_routing_replay` 时，PD 下一条记录的专家路由由两端拼接而成：prefill 返回 prompt 段 `[start_len, prompt_len)`，decode 只返回生成段 `[prompt_len, seqlen - 1)`。Router 会给 decode 请求注入 `routed_experts_start_len`，避免 decode 重复传输 prompt 段。
 
-KV cache 传输只搬运缓存内容，decode 侧没有 prompt 段的路由记录，所以 prompt 段必须来自 prefill。PD 下开启 R3 需要使用 SGLang 0.5.23，并打上 `docker/patch/sglang-0.5.23.patch`。
+KV cache 传输只搬运缓存内容，decode 侧没有 prompt 段的路由记录，所以 prompt 段必须来自 prefill。PD 下开启 R3 需要使用打上 `docker/patch/sglang-b7b58a5153.patch` 的 SGLang，仓库的 Dockerfile 构建的镜像已包含这个 patch。
 
-`trainer.routed_experts_dtype` 对两端同样生效，`auto` 时各端按自己在 `meta_info.routed_experts_dtype` 中报告的类型解码。
+回传的 routed expert id 在链路上的编码类型由引擎按模型的专家数自动选择（不超过 256 个专家用 `uint8`，不超过 32768 个用 `int16`，否则用 `int32`），不需要配置。各端在 `meta_info.routed_experts_dtype` 中报告所用类型，Router 按报告的类型解码。
 
 ## 6.注意事项
 
 - **与 Rust server 不兼容**：`rollout.env_vars.SGLANG_RUST_SERVER` 为真时，SGLang 要求 bootstrap 端口与 HTTP 端口相同，而框架固定使用 `port + 2`，因此 PD 分离下会在启动时直接报错。
 - **prefill 失败**：prefill 返回非 2xx 或请求异常时，Router 通知 decode 中止，并向智能体返回 502 `Prefill worker failed`。decode 请求异常（包括超时）同样返回 502。
-- **摘除 prefill 引擎**：引擎关闭时会调用 `exclude_worker`。摘除 prefill 时，所有绑定到它的会话的 decode 端会被一并中止，否则 decode 会一直等待 KV cache，直到 SGLang 的 `SGLANG_DISAGGREGATION_WAITING_TIMEOUT`（默认 300 秒）。
+- **摘除 prefill 引擎**：健康检查判定引擎故障并摘除它时，框架会调用 Router 的 `remove_worker`。摘除 prefill 时，所有绑定到它的会话的 decode 端会被一并中止，否则 decode 会一直等待 KV cache，直到 SGLang 的 `SGLANG_DISAGGREGATION_WAITING_TIMEOUT`（默认 300 秒）。
 - **中止单个 attempt**：`abort_session` 会先中止 decode、再中止 prefill；任一端失败都返回 503，并保留该会话的绑定。
 - **负载阈值需分别调**：一个请求会同时占用一个 prefill slot 和一个 decode slot，直到整个请求结束才一起释放，所以两端的在途数差异来自两池的 slot 数量比例，例如 1P:3D 时单个 prefill slot 承载的请求约是 decode 的 3 倍。粘滞的收益也不同：多轮 agent 场景下上下文逐轮增长，粘到同一个 prefill 能复用 prefix cache、省掉大部分 prompt 计算。decode 默认不开 radix cache（`disaggregation_decode_enable_radix_cache: false`），每轮都要从 prefill 收完整的 KV cache，粘滞几乎没有收益，阈值可以设得更低，让负载更均衡；开启后 decode 会先在本地匹配前缀，prefill 只传输未命中的部分，此时粘到同一个 decode 可以省掉前缀的重复传输，decode 阈值也应相应调高。

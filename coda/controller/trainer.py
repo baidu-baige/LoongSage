@@ -16,7 +16,6 @@ from coda.controller.rollout_sampler import RolloutSampler
 from coda.resource_scheduler import ResourceScheduler
 from coda.data_factory.data_source import RolloutDataSourceWithBuffer
 from coda.agentflow.agent_flow import AgentFlow
-from coda.agentflow.router.parser import ROUTED_EXPERTS_DTYPE_CHOICES
 from coda.agentflow.trajectory_store import TrajectoryGroup
 from coda.data_factory.data_processor import (
     split_traj_group_by_dp,
@@ -206,13 +205,6 @@ class Trainer:
         ):
             raise ValueError(
                 "rollout.eval.interval > 0 requires at least one dataset with eval_prompt_data_path"
-            )
-
-        routed_experts_dtype = self.config.trainer.routed_experts_dtype
-        if routed_experts_dtype not in ROUTED_EXPERTS_DTYPE_CHOICES:
-            raise ValueError(
-                f"trainer.routed_experts_dtype must be one of {ROUTED_EXPERTS_DTYPE_CHOICES}, "
-                f"got {routed_experts_dtype!r}"
             )
 
         self._validate_read_only_ckpt_paths()

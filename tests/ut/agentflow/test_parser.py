@@ -870,16 +870,6 @@ def test_engine_wire_dtype_boundaries() -> None:
     ]
     # Unknown expert count cannot be proven lossless: stay wide.
     assert resolve(None) == "int32"
-    # Explicit narrow dtypes fail fast when ids would overflow.
-    with pytest.raises(ValueError, match="cannot hold"):
-        resolve(257, "uint8")
-    with pytest.raises(ValueError, match="cannot hold"):
-        resolve(32769, "int16")
-    with pytest.raises(ValueError, match="num_experts"):
-        resolve(None, "uint8")
-    with pytest.raises(ValueError, match="must be 'auto'"):
-        resolve(128, "uint16")
-    assert resolve(32769, "int32") == "int32"
 
 
 @pytest.fixture

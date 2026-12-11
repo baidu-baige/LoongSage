@@ -276,8 +276,6 @@ class LLMGenerateResponse:
 
 # Wire dtypes SGLang may report in meta_info["routed_experts_dtype"]; absent means int32.
 _R3_WIRE_DTYPES = {"int32": torch.int32, "int16": torch.int16, "uint8": torch.uint8}
-# Accepted values of ``trainer.routed_experts_dtype``.
-ROUTED_EXPERTS_DTYPE_CHOICES = ("auto", *_R3_WIRE_DTYPES)
 
 # Spare rows (fraction of the needed rows) added when the routing buffer grows.
 _R3_GROWTH = 0.125
