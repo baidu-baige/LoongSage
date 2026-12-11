@@ -431,7 +431,9 @@ def _decode_response_r3(
         parts.append(
             deserialize_routed_experts(b64, decode_rows, meta.get("routed_experts_dtype") or "int32")
         )
-    tensor = _compact_expert_ids(torch.cat(parts, dim=0))
+    # Each half is already compacted by deserialize_routed_experts; torch.cat widens to
+    # the dtype of whichever half holds the larger ids.
+    tensor = torch.cat(parts, dim=0)
     return torch.cat([tensor, tensor[-1:]], dim=0)
 
 

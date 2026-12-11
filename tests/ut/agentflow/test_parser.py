@@ -845,6 +845,26 @@ def test_pd_decodes_each_half_with_its_own_wire_dtype() -> None:
     assert experts[:, 0].tolist() == [11, 12, 13, 61, 61]
 
 
+@pytest.mark.parametrize(
+    ("prefill_ids", "decode_ids"),
+    [([300, 12, 13], [61]), ([11, 12, 13], [300])],
+)
+def test_pd_stitches_halves_that_compact_to_different_dtypes(
+    prefill_ids: list[int], decode_ids: list[int]
+) -> None:
+    """A half holding an id above 255 stays int16; the stitched tensor follows it."""
+    experts = _decode_pd(
+        _pd_body(routed_experts=_blob(decode_ids, "B" if max(decode_ids) < 256 else "h"),
+                 prompt_tokens=3, completion_tokens=2,
+                 routed_experts_dtype="uint8" if max(decode_ids) < 256 else "int16"),
+        _pd_body(routed_experts=_blob(prefill_ids, "B" if max(prefill_ids) < 256 else "h"),
+                 prompt_tokens=3, completion_tokens=1,
+                 routed_experts_dtype="uint8" if max(prefill_ids) < 256 else "int16"),
+    )
+    assert experts.dtype == torch.int16
+    assert experts[:, 0].tolist() == [*prefill_ids, *decode_ids, decode_ids[-1]]
+
+
 def test_pd_ignores_the_prefill_body_without_r3() -> None:
     """With R3 off the prefill reply is never parsed, so a malformed one is harmless."""
     decode = _pd_body(routed_experts="", prompt_tokens=3, completion_tokens=2)
