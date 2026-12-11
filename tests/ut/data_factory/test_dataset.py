@@ -342,6 +342,17 @@ class TestReadFile(unittest.TestCase):
         _write_jsonl(path, records)
         self.assertEqual(list(read_file(f"{path}@[4:]")), records[4:])
 
+    def test_read_end_relative_slices(self):
+        path = self._path("data.jsonl")
+        records = [{"id": i} for i in range(6)]
+        _write_jsonl(path, records)
+        for start, stop in [(None, -1), (-1, None), (-3, -1), (1, -2),
+                            (-4, 4), (-20, 2), (3, -20), (-2, -4)]:
+            with self.subTest(start=start, stop=stop):
+                left = "" if start is None else start
+                right = "" if stop is None else stop
+                self.assertEqual(list(read_file(f"{path}@[{left}:{right}]")), records[start:stop])
+
     def test_skips_empty_lines(self):
         path = self._path("empty_lines.jsonl")
         with open(path, "w") as f:
@@ -393,6 +404,15 @@ class TestReadFile(unittest.TestCase):
         self.assertEqual(
             list(read_file(f"{self._path('data')}@[2:4]")),
             [{"id": 2}, {"id": 3}],
+        )
+
+    def test_directory_end_relative_slice_applies_across_shards(self):
+        os.mkdir(self._path("data"))
+        _write_jsonl(self._path("data/a.jsonl"), [{"id": i} for i in range(3)])
+        _write_jsonl(self._path("data/b.jsonl"), [{"id": i} for i in range(3, 6)])
+        self.assertEqual(
+            list(read_file(f"{self._path('data')}@[-4:-1]")),
+            [{"id": 2}, {"id": 3}, {"id": 4}],
         )
 
     def test_directory_ignores_non_dataset_files_and_hidden_dirs(self):
