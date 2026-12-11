@@ -8,7 +8,7 @@
 # 2. Prepare the kubeconfig of the K8s sandbox used for SWE rollouts at k8s/kubeconfig.yaml, or
 #    override data_source.sandbox.kubeconfig on the command line.
 #
-# 3. Once the node has joined (`ray status` shows 8 GPUs), launch on the head node only:
+# 3. Launch with those paths:
 #      bash examples/start.sh qwen4_35b_a3b/swe_h20_1node \
 #        hf_model_path=/root/Qwen4-35B-A3B \
 #        data_source.dataset.prompt_data_path=/root/R2E-Gym-Subset

@@ -64,7 +64,7 @@ ______________________________________________________________________
 ## 📰 最新动态 (News)
 
 - **[2026-12]** 支持 Qwen4-35B-A3B，DAPO 与 SWE 配方见 [`conf/qwen4_35b_a3b/`](conf/qwen4_35b_a3b/)！
-- **[2026-11]** 支持采用 Loop Transformers 架构的 Inkling2-mini，DAPO 配方见 [`conf/inkling2_mini_bf16/`](conf/inkling2_mini_bf16/)！
+- **[2026-11]** 支持采用 Loop Transformers 架构的 Inkling2-mini，DAPO 与 SWE 配方见 [`conf/inkling2_mini_bf16/`](conf/inkling2_mini_bf16/)！
 - **[2026-11]** 发布 [v0.2.1](https://github.com/baidu-baige/LoongSage/releases/tag/v0.2.1)：DeepSeek-V4.1 视觉训练、ERNIE-5.5-Flash、组级别奖励（group reward）以及单卡 Countdown 示例！
 - **[2026-11]** 发布首个正式版本 [v0.2.0](https://github.com/baidu-baige/LoongSage/releases/tag/v0.2.0)：DeepSeek-V4.1 训练、PPO 与 SFT、Qwen3-VL 图像模态 RL、SGLang 0.5.23！
 - **[2026-10]** 支持 DeepSeek-V4.1-Flash [QAT 训练](conf/dsv41_flash/)，并新增 [RLCD2 训练配方](conf/rlcd2/)！
