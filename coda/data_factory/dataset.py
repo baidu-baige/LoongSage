@@ -104,13 +104,9 @@ def _slice_rows(reader, row_slice):
     """Apply a unit-step Python slice without materializing the full row stream."""
     start, stop = row_slice.start, row_slice.stop
     if start is not None and start < 0:
-        tail = deque()
-        length = 0
-        for row in reader:
-            length += 1
+        tail, length = deque(maxlen=-start), 0
+        for length, row in enumerate(reader, 1):
             tail.append(row)
-            if len(tail) > -start:
-                tail.popleft()
 
         first, last, _ = row_slice.indices(length)
         # The first retained row is max(0, length + start).
