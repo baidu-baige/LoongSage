@@ -113,6 +113,41 @@ def test_timeout_renders_as_exception_tag_in_the_observation():
     assert "<exception>Command timed out after 600s</exception>" in rendered
 
 
+def test_agent_counters_sum_across_step_trajectories():
+    from coda.agentflow.agent.swe.mini_swe_agent import agent_metrics
+    from coda.utils.eval_utils import metadata_metrics, reduce_metadata_metrics
+
+    attempts = [
+        ("Submitted", "patch", 2, 0),
+        ("LimitsExceeded", "", 0, 2),
+        ("Submitted", " \n", 1, 0),
+        ("Submitted", "patch", 1, 0),
+    ]
+    values_by_spec = {}
+    for exit_status, submission, format_errors, cmd_timeouts in attempts:
+        metrics = agent_metrics(
+            exit_status=exit_status,
+            submission=submission,
+            format_errors=format_errors,
+            cmd_timeouts=cmd_timeouts,
+        )
+        for key, value in metrics.items():
+            assert type(value) is (int if key.startswith("metric/sum/") else float)
+        for spec, value in metadata_metrics(metrics).items():
+            values_by_spec.setdefault(spec, []).append(value)
+
+    reduced = reduce_metadata_metrics(values_by_spec)
+    assert reduced == {
+        "swe_submitted_sum": 3,
+        "swe_empty_patch_sum": 1,
+        "swe_format_errors_sum": 4,
+        "swe_cmd_timeouts_sum": 2,
+        "swe_step_limit_mean": 0.25,
+        "swe_format_error_limit_mean": 0.0,
+        "swe_context_exceeded_mean": 0.0,
+    }
+    for key, value in reduced.items():
+        assert type(value) is (int if key.endswith("_sum") else float)
 # ---------------------------------------------------------------------------
 # HTTP client pooling: agent -> router calls must reuse one connection pool
 # ---------------------------------------------------------------------------

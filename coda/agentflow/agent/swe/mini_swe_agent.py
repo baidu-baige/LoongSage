@@ -154,6 +154,7 @@ class CodaSandboxEnvironment:
         self._execute = execute
         self._cwd = cwd
         self._shell_prefix = shell_prefix
+        self.cmd_timeouts = 0
         self._cancel_event = cancel_event
         # mini-swe-agent accesses env.config.cwd
         self.config = type("_Cfg", (), {"cwd": cwd, "to_dict": lambda s: {"cwd": cwd}})()
@@ -183,6 +184,8 @@ class CodaSandboxEnvironment:
                 "returncode": result.get("exit_code", -1),
                 "exception_info": result.get("error", "") if result.get("timed_out") else "",
             }
+            if result.get("timed_out"):
+                self.cmd_timeouts += 1
         except ExecutionCancelled:
             raise
         except Exception as e:
@@ -229,6 +232,7 @@ class FormatErrorLimitedAgent(DefaultAgent):
         super().__init__(*args, **kwargs)
         self.max_consecutive_format_errors = max_consecutive_format_errors
         self._consecutive_format_errors = 0
+        self.format_errors = 0
         self._cancel_event = cancel_event
 
     def run(self, task: str = "", messages: list[dict] | None = None, **kwargs) -> dict:
@@ -255,6 +259,7 @@ class FormatErrorLimitedAgent(DefaultAgent):
                     isinstance(msg, dict) and msg.get("extra", {}).get("interrupt_type") == "FormatError"
                     for msg in e.messages
                 ):
+                    self.format_errors += 1
                     self._consecutive_format_errors += 1
                     if self._consecutive_format_errors >= self.max_consecutive_format_errors:
                         logger.warning(
@@ -292,6 +297,32 @@ class FormatErrorLimitedAgent(DefaultAgent):
         return self.add_messages(
             *self.model.format_observation_messages(message, outputs, self.get_template_vars())
         )
+
+
+def agent_metrics(
+    *,
+    exit_status: str,
+    submission: str,
+    format_errors: int,
+    cmd_timeouts: int,
+) -> dict[str, int | float]:
+    """Per-attempt mini-swe metrics keyed ``metric/<reduction>/<name>``.
+
+    Each flag is 0/1 and each counter is this attempt's count. Integer ``sum`` keys
+    report totals over the step (``rollout/swe_submitted_sum`` = trajectories submitted
+    this step; ``rollout/swe_cmd_timeouts_sum`` = command timeouts across trajectories).
+    Float ``mean`` keys report exit-status rates.
+    """
+    submitted = exit_status == "Submitted"
+    return {
+        "metric/sum/swe_submitted": int(submitted),
+        "metric/sum/swe_empty_patch": int(submitted and not submission.strip()),
+        "metric/sum/swe_format_errors": int(format_errors),
+        "metric/sum/swe_cmd_timeouts": int(cmd_timeouts),
+        "metric/mean/swe_step_limit": float(exit_status == "LimitsExceeded"),
+        "metric/mean/swe_format_error_limit": float(exit_status == "FormatErrorLimitExceeded"),
+        "metric/mean/swe_context_exceeded": float(exit_status == CONTEXT_LENGTH_EXCEEDED),
+    }
 
 
 @register_agent("mini-swe")
@@ -450,9 +481,19 @@ class SWEAgent(BaseAgent):
             "mini-swe-agent done: instance=%s exit=%s steps=%d",
             metadata.get("instance_id", "?"), exit_status, n_steps,
         )
-        return await asyncio.to_thread(
+        submission = result.get("submission", "") if isinstance(result, dict) else ""
+        metrics = agent_metrics(
+            exit_status=exit_status,
+            submission=submission if isinstance(submission, str) else "",
+            format_errors=agent.format_errors,
+            cmd_timeouts=env.cmd_timeouts,
+        )
+        reward = await asyncio.to_thread(
             self.reward_fn,
             messages,
             trajectory.get("label", ""),
             {**metadata, "sandbox_client": self.sandbox_client, "sandbox_id": self.sandbox_id},
         )
+        # Reward keys win on collision; agent counters still ride along otherwise.
+        reward.extra_info = {**metrics, **reward.extra_info}
+        return reward
