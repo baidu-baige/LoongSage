@@ -162,6 +162,52 @@ def test_cancel_leaves_driver_sandbox_to_the_driver():
     assert client.deleted == []
 
 
+@pytest.mark.parametrize("agent_cls", [_CreatingAgent, _FailingAgent])
+def test_close_failure_preserves_attempt_result(agent_cls, caplog):
+    class _CloseFailingAgent(agent_cls):
+        async def close(self):
+            await super().close()
+            raise RuntimeError("close failed")
+
+    result = asyncio.run(_worker(_CloseFailingAgent).run_attempt(_request(sandbox_id=None)))
+
+    assert _FakeAgent.instances[0].closed
+    assert "close failed" in caplog.text
+    if agent_cls is _CreatingAgent:
+        assert result.error is None
+        assert result.reward.final_reward == 0.5
+        assert result.sandbox_id == "sandbox-made-by-agent"
+    else:
+        assert result.error.startswith("ValueError: boom")
+        assert "Traceback" in result.error
+        assert result.reward is None
+
+
+def test_close_failure_preserves_cancellation_and_sandbox_cleanup(caplog):
+    class _CloseFailingAgent(_CreatingThenHangingAgent):
+        async def close(self):
+            await super().close()
+            raise RuntimeError("close failed")
+
+    client = _cancel_attempt(_CloseFailingAgent, _request(sandbox_id=None))
+
+    assert client.deleted == ["sandbox-made-by-agent"]
+    assert _FakeAgent.instances[0].cancelled
+    assert _FakeAgent.instances[0].closed
+    assert "close failed" in caplog.text
+
+
+def test_cancellation_during_close_propagates():
+    class _CloseCancelledAgent(_FakeAgent):
+        async def close(self):
+            await super().close()
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_worker(_CloseCancelledAgent).run_attempt(_request()))
+    assert _FakeAgent.instances[0].closed
+
+
 class _FakeRef:
     """Awaitable standing in for a Ray ObjectRef; resolves when the test says so."""
 
