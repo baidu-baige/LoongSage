@@ -765,3 +765,205 @@ index 120b9b5e8a..3bd6f2a52a 100644
      def precompile_kernels_after_loading(self) -> None:
          from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
  
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 1f7dc327f3..5c12949085 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -6412,6 +6412,22 @@ class Scheduler(
+                 and self.decode_offload_manager is not None
+             ):
+                 idle &= len(self.decode_offload_manager.ongoing_offload) == 0
++            if self.disaggregation_mode == DisaggregationMode.PREFILL:
++                # An aborted room is concluded as KVPoll.Failed without waiting for
++                # its buffered chunks, so every request list can be empty while the
++                # transfer worker still has RDMA writes in flight. Offload follows a
++                # 200 from /flush_cache by deregistering those memory regions, which
++                # would either invalidate in-flight work requests or unmap memory
++                # whose MR is still live. _staging_outstanding is the counter the
++                # abort ack itself relies on, so gate on it here too.
++                _kv_mgr = getattr(
++                    self.disagg_prefill_bootstrap_queue, "kv_manager", None
++                )
++                if _kv_mgr is not None and hasattr(_kv_mgr, "_staging_outstanding"):
++                    # .copy() is one C-level call: worker threads mutate this
++                    # defaultdict concurrently, and iterating it directly would hit
++                    # "dictionary changed size during iteration".
++                    idle &= not any(_kv_mgr._staging_outstanding.copy().values())
+ 
+             # HiCache: in-flight async ops (GPU↔Host↔L3) must drain before
+             # destructive operations like attach/detach/flush_cache.
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index 86f01d0253..04bfa90b29 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -237,6 +237,16 @@ class SchedulerBatchResultProcessor:
+             req_to_token_pool=self.req_to_token_pool,
+             start_len=start_len,
+         )
++        if (
++            req.routed_experts is not None
++            and req.routed_experts.dtype != capturer.output_dtype
++        ):
++            # Downcast here rather than at the encoder: this also cuts the
++            # scheduler -> detokenizer hop, and every encoder path downstream
++            # (detokenizer base64, tokenizer_manager tensor path) is dtype
++            # agnostic. The dtype is picked from the model's expert count when
++            # the capturer is built, so no per-request value check is needed.
++            req.routed_experts = req.routed_experts.to(capturer.output_dtype)
+ 
+         expected_rows = max(0, seqlen - 1 - start_len)
+         if (
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 82a03c132a..92893d5752 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -219,6 +219,9 @@ from sglang.srt.server_args import (
+ from sglang.srt.speculative.spec_decoding_metrics import (
+     populate_spec_info,
+ )
++from sglang.srt.state_capturer.routed_experts_dtype import (
++    resolve_routed_experts_dtype,
++)
+ from sglang.srt.utils import (
+     configure_gc_logging,
+     freeze_gc,
+@@ -773,6 +776,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         self.model_path = get_model().model_path
+         self.served_model_name = get_serving().served_model_name
+         self.model_config = model_config_class.from_server_args(server_args)
++        # Wire dtype of meta_info.routed_experts. Resolved from the model's
++        # expert count so clients decode the blob without knowing the model.
++        self.routed_experts_dtype = (
++            resolve_routed_experts_dtype(
++                getattr(self.model_config.hf_text_config, "num_experts", None),
++            )
++            if get_exec().features.enable_return_routed_experts
++            else "int32"
++        )
+         self.is_generation = self.model_config.is_generation
+         self.context_len = self.model_config.context_len
+         self.max_req_input_len = None  # Will be set later in engine.py
+@@ -3305,6 +3317,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     if isinstance(val, torch.Tensor):
+                         val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                     meta_info["routed_experts"] = val
++                    # Lets the client decode the blob without knowing the model;
++                    # mirrors the capturer's choice (see init_model_config).
++                    meta_info["routed_experts_dtype"] = self.routed_experts_dtype
+             if getattr(recv_obj, "indexer_topk", None):
+                 val = recv_obj.indexer_topk[i]
+                 if val is not None:
+diff --git a/python/sglang/srt/state_capturer/routed_experts.py b/python/sglang/srt/state_capturer/routed_experts.py
+index fb2374343a..2c60b51768 100644
+--- a/python/sglang/srt/state_capturer/routed_experts.py
++++ b/python/sglang/srt/state_capturer/routed_experts.py
+@@ -27,11 +27,14 @@ from sglang.srt.runtime_context import (
+     is_scheduler_io_rank,
+ )
+ from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
++from sglang.srt.state_capturer.routed_experts_dtype import resolve_routed_experts_dtype
+ from sglang.srt.utils.device import async_d2h
+ 
+ # Key of the routed-expert rows in the tensor dicts pipeline stages exchange.
+ PP_ROUTED_EXPERTS_KEY = "routed_experts"
+ 
++_WIRE_DTYPES = {"uint8": torch.uint8, "int16": torch.int16, "int32": torch.int32}
++
+ 
+ def _is_scattered_a2a_backend() -> bool:
+     """Return whether routed tokens are scattered across attention-TP ranks."""
+@@ -66,6 +69,14 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+     ) -> Optional["RoutedExpertsCapturer"]:
+         if not get_exec().features.enable_return_routed_experts:
+             return None
++        # Narrowest lossless wire dtype resolved from the model's expert count;
++        # the tokenizer manager resolves the same name for meta_info.routed_experts_dtype
++        # so clients decode the blob without knowing the model.
++        output_dtype = _WIRE_DTYPES[
++            resolve_routed_experts_dtype(
++                getattr(model_config.hf_text_config, "num_experts", None),
++            )
++        ]
+         # The loader attaches this to every entry model, including wrappers.
+         # Size from the owner, independent of which runner is currently active.
+         num_fused_shared_experts = model.shared_experts_config.num_fused_shared_experts
+@@ -77,6 +88,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+             stage_start_layer=stage_start_layer,
+             stage_end_layer=stage_end_layer,
+             device=device,
++            output_dtype=output_dtype,
+         )
+ 
+     def __init__(
+@@ -88,7 +100,9 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+         stage_start_layer: int,
+         stage_end_layer: int,
+         device: str,
++        output_dtype: torch.dtype = torch.int32,
+     ):
++        self.output_dtype = output_dtype
+         self.num_fused_shared_experts = num_fused_shared_experts
+         # Global ids [start, end) of this pipeline stage's layers; the whole
+         # model without PP.
+@@ -278,14 +292,16 @@ def destroy_global_experts_capturer():
+ 
+ 
+ def extract_routed_experts_from_meta_info(data):
+-    # To solve the performance issue, we return the experts_ids in base64
+-    # We left this function for user to change it back to normal int32
++    # To solve the performance issue, we return the experts_ids in base64.
++    # The wire dtype is narrowest-fit (see meta_info.routed_experts_dtype);
++    # widen to int32 so callers keep seeing one dtype.
+     # See detokenizer_manager::_extract_routed_experts
+     routed_experts_base64 = data["meta_info"].get("routed_experts", None)
++    dtype = data["meta_info"].get("routed_experts_dtype", "int32")
+     routed_experts = np.frombuffer(
+-        pybase64.b64decode(routed_experts_base64.encode("utf-8")), dtype=np.int32
++        pybase64.b64decode(routed_experts_base64.encode("utf-8")), dtype=np.dtype(dtype)
+     )
+-    return routed_experts
++    return routed_experts.astype(np.int32, copy=False)
+ 
+ 
+ def disable_routed_experts_capture_for_draft(model: Any) -> None:
+diff --git a/python/sglang/srt/state_capturer/routed_experts_dtype.py b/python/sglang/srt/state_capturer/routed_experts_dtype.py
+new file mode 100644
+index 0000000000..91030739d1
+--- /dev/null
++++ b/python/sglang/srt/state_capturer/routed_experts_dtype.py
+@@ -0,0 +1,35 @@
++"""Wire dtype selection for routed-expert ids (R3).
++
++Expert ids are non-negative and strictly smaller than ``num_experts``, so the
++narrowest integer that can represent every id is lossless on the wire. The
++scheduler (``RoutedExpertsCapturer``) downcasts to the resolved dtype before the
++tensor leaves the engine and the tokenizer manager advertises the same choice in
++``meta_info.routed_experts_dtype``, so a client can decode the base64 blob
++without knowing the model.
++
++Both sides resolve through :func:`resolve_routed_experts_dtype` so the decision
++cannot drift.
++"""
++
++from typing import Any, Optional
++
++# Narrowest first; picks the first one wide enough for every id.
++_NARROWEST_FIRST = (("uint8", 2**8), ("int16", 2**15), ("int32", 2**31))
++
++
++def resolve_routed_experts_dtype(
++    num_experts: Optional[Any],
++) -> str:
++    """Return the wire dtype name (``"uint8"``/``"int16"``/``"int32"``).
++
++    Picks the narrowest lossless dtype from the model's expert count
++    (``uint8`` for <= 256 experts, ``int16`` for <= 32768, else ``int32``).
++    An unknown expert count falls back to ``int32``.
++    """
++    if num_experts is None:
++        return "int32"
++    num_experts = int(num_experts)
++    for name, limit in _NARROWEST_FIRST:
++        if num_experts <= limit:
++            return name
++    return "int32"

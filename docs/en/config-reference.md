@@ -126,15 +126,15 @@ Controls the SGLang inference cluster, the sampler, filters and eval.
 
 `sglang_replicas` describes how the inference cluster is split by role; each role can own dedicated GPUs. By default only the `regular` group is enabled (i.e. no PD split).
 
-> **Note**: Full PD disaggregation is not supported yet. For now keep `prefill.num_nodes` and `decode.num_nodes` at `0` and use `regular` only.
+> **Note**: To enable PD disaggregation, set `regular` to `0` and give both `prefill` and `decode` nodes or replicas. See [11.5](#115-sglang-pd-disaggregation) for the constraints.
 
 | Field | Default | Description | Constraints |
 | --- | --- | --- | --- |
-| `sglang_replicas.regular.num_nodes` | `1` | Number of "unified prefill+decode" replicas (each replica owns `num_gpus_per_replica` GPUs). | Mutually exclusive with `prefill` / `decode`. |
+| `sglang_replicas.regular.num_nodes` | `1` | Nodes allotted to the regular group. The GPU budget is `num_nodes × rollout.num_gpus_per_node`, and the replica count follows from dividing it by `num_gpus_per_replica`. | Mutually exclusive with `prefill` / `decode`. |
 | `sglang_replicas.regular.num_gpus_per_replica` | `8` | GPUs per regular replica. | Must divide evenly against `rollout.num_gpus_per_node` or span nodes cleanly. |
-| `sglang_replicas.prefill.num_nodes` | `0` | Number of dedicated prefill replicas. | Full PD disaggregation is unsupported; keep at `0`. |
+| `sglang_replicas.prefill.num_nodes` | `0` | Nodes allotted to the dedicated prefill group. To share a physical node, set `rollout.num_gpus_per_node` to the per-group GPU budget and give each group `num_nodes: 1`. | PD disaggregation is enabled only when this and `decode` are both above `0`. |
 | `sglang_replicas.prefill.num_gpus_per_replica` | `8` | GPUs per prefill replica. |  |
-| `sglang_replicas.decode.num_nodes` | `0` | Number of dedicated decode replicas. |  |
+| `sglang_replicas.decode.num_nodes` | `0` | Nodes allotted to the dedicated decode group. |  |
 | `sglang_replicas.decode.num_gpus_per_replica` | `8` | GPUs per decode replica. |  |
 | `sglang_replicas.decode.sglang_args` | `{disable_cuda_graph: false}` | Overrides `rollout.sglang_args` for the decode replica (decode usually wants CUDA graph on). | Only affects the decode replica. |
 
@@ -165,7 +165,7 @@ Agent-side Router and tokenizer settings, plus framework-level trajectory dumpin
 | `agentflow.router.ip` | `""` | Router listen IP. Empty means auto-resolve to the local routable IP at runtime. | Usually no manual configuration needed. |
 | `agentflow.router.port` | `0` | Router listen port. `0` means pick a free port at runtime. | — |
 | `agentflow.router.accumulate_reasoning` | `true` | Accumulate reasoning tokens into the context across multi-turn dialogues. | If disabled, reasoning content only affects the current turn. |
-| `agentflow.router.rollout_worker_load_threshold` | `32` | Per-worker load threshold; above it the router load-balances. | Smaller values balance more aggressively at higher scheduling overhead. |
+| `agentflow.router.rollout_worker_load_threshold` | `{regular: 32, prefill: 32, decode: 16}` | In-flight requests a pinned slot may carry before the router drops stickiness and re-balances. Keyed by `worker_type`, with a key for every enabled `sglang_replicas` group (no default fallback). | Smaller values balance more aggressively but reuse less prefix cache. `prefill` / `decode` apply only under PD; they are set separately because the two pools can use different parallelism and replica counts, so one engine carries a different number of requests. |
 | `agentflow.router.proxy_timeout_seconds` | `1800` | Router → SGLang per-request timeout in seconds. | Must be `>=` the longest single-attempt generation time. |
 | `agentflow.router.abort_timeout_seconds` | `600` | Seconds to wait when aborting in-flight requests at a step boundary. | Paired with `rollout.partial`. |
 | `agentflow.router.max_connections` | `512` | Max concurrent connections accepted by the router. | Tune together with `sglang_args.max_running_requests`. |
@@ -397,7 +397,12 @@ The dependencies below span multiple sections and are the most common pitfalls w
 
 ### 11.5 SGLang PD disaggregation
 
-- **Full PD disaggregation is not supported yet.** For now keep the single `regular` shape, i.e. both `sglang_replicas.prefill.num_nodes` and `decode.num_nodes` at `0`.
+See [PD Disaggregation](./pd-disaggregation.md) for how it works and a full configuration.
+
+- `regular` and `prefill` / `decode` are mutually exclusive: under PD, `regular` must be `0` and both `prefill` and `decode` need replicas, otherwise startup fails.
+- Every enabled group must satisfy `tp_size × pp_size == num_gpus_per_replica`, otherwise weight-sync ranks are misaligned.
+- PD disaggregation is incompatible with `rollout.env_vars.SGLANG_RUST_SERVER`.
+- `agentflow.router.rollout_worker_load_threshold` needs both a `prefill` and a `decode` key.
 
 ### 11.6 Eval
 
