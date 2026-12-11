@@ -177,14 +177,12 @@ class AgentWorker:
             )
         finally:
             if agent is not None:
-                with_close = getattr(agent, "close", None)
-                if with_close is not None:
-                    try:
-                        await agent.close()
-                    except Exception as exc:
-                        # Preserve the result (including the sandbox id) or cancellation
-                        # so the driver can finish the attempt's lifecycle.
-                        logger.warning("[agent-worker] agent close failed: %s", exc, exc_info=True)
+                try:
+                    await agent.close()
+                except Exception as exc:
+                    # Preserve the result (including the sandbox id) or cancellation
+                    # so the driver can finish the attempt's lifecycle.
+                    logger.warning("[agent-worker] agent close failed: %s", exc, exc_info=True)
 
 
 class AgentWorkerPool:
