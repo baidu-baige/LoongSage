@@ -66,7 +66,7 @@ ______________________________________________________________________
 - **[2026-11]** 支持采用 Loop Transformers 架构的 Inkling2-mini，DAPO 配方见 [`conf/inkling2_mini_bf16/`](conf/inkling2_mini_bf16/)！
 - **[2026-11]** 发布 [v0.2.1](https://github.com/baidu-baige/LoongSage/releases/tag/v0.2.1)：DeepSeek-V4.1 视觉训练、ERNIE-5.5-Flash、组级别奖励（group reward）以及单卡 Countdown 示例！
 - **[2026-11]** 发布首个正式版本 [v0.2.0](https://github.com/baidu-baige/LoongSage/releases/tag/v0.2.0)：DeepSeek-V4.1 训练、PPO 与 SFT、Qwen3-VL 图像模态 RL、SGLang 0.5.23！
-- **[2026-10]** 支持 DeepSeek-V4.1-Flash [QAT 训练](conf/dsv41_flash/)，并新增 [RLCD2 训练配方](conf/rlcd2/)！
+- **[2026-10]** 支持 DeepSeek-V4.1-Flash [QAT 训练](conf/dsv41_flash/)，并新增 [RLCD2 训练配方](coda/custom/rlcd2/conf/rlcd2_4b_h20_1node.yaml)！
 - **[2026-10]** 技术报告 [*LoongSage: A Production-Grade, High-Efficiency Agentic RL Framework for Frontier LLMs with Validated Recipes*](https://arxiv.org/abs/2610.16352) 已在 arXiv 发布！
 - **[2026-09]** 原生支持黑盒智能体 OpenCode、Codex 与 Claude Code，无需改动智能体代码即可直接用于 RL 训练（配方见 [`conf/qwen3_coder_30b_a3b/`](conf/qwen3_coder_30b_a3b/)）！
 - **[2026-08]** LoongSage 正式开源！
@@ -95,7 +95,7 @@ ______________________________________________________________________
 
 训练侧通过 Megatron-Bridge 的 `AutoBridge` 加载模型，推理侧由 SGLang 提供服务，框架内没有针对单个模型的适配代码，因此理论上 Megatron-Bridge 与 SGLang 同时支持的模型均可训练。下表以外的模型可能需要自行调整并行与显存相关配置。
 
-以下模型已通过 [`conf/`](conf/) 中的配方验证：
+以下模型已通过 [`conf/`](conf/) 和 [`coda/custom/`](coda/custom/) 中的配方验证。
 
 | 模型 | 配方 | 硬件（节点数 × 8 卡） |
 | :--- | :--- | :--- |
@@ -110,8 +110,8 @@ ______________________________________________________________________
 | Qwen3.8-27B | [`qwen3.8_27b/`](conf/qwen3.8_27b/)：DAPO、mini-SWE | H20 × 1 |
 | Inkling2-mini（BF16） | [`inkling2_mini_bf16/`](conf/inkling2_mini_bf16/)：DAPO | H20 × 1 |
 | Qwen3-4B | [`qwen3_4b/`](conf/qwen3_4b/)：DAPO、SFT | H800 × 1，H20 × 1 |
-| Qwen3-0.6B | [`qwen3_0_6b/`](conf/qwen3_0_6b/)：Countdown | 1 卡 |
-| StartLux-Decision-v1.1-4B-AutoThink | [`rlcd2/`](conf/rlcd2/)：RLCD2 | H20 × 1 |
+| Qwen3-0.6B | [Countdown](coda/custom/countdown/conf/countdown_1gpu.yaml) | 1 卡 |
+| StartLux-Decision-v1.1-4B-AutoThink | [RLCD2](coda/custom/rlcd2/conf/rlcd2_4b_h20_1node.yaml) | H20 × 1 |
 
 QAT（`trainer.qat`）目前支持 DeepSeek-V4.1（权重 + 激活 QAT）和 ERNIE-5.5-Flash（仅权重 QAT），其他模型均以 BF16 训练。
 

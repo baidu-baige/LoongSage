@@ -232,7 +232,7 @@ AgentFlow-related configuration is concentrated under `agentflow.*`, `rollout.*`
 | `data_sources[i].sandbox.command_exec_timeout_seconds` / `sandbox_creation_timeout_seconds` | Command execution / pod creation timeout |
 | `data_sources[i].sandbox.kubeconfig` / `pod_manifest_path` | K8s sandbox kubeconfig and pod manifest paths |
 | `agentflow.tokenizer.manager.mode` / `num_workers` | TokenizerManager backend (`thread`/`process`) and concurrency |
-| `agentflow.tokenizer.custom_chat_template_path` | Path to a custom chat-template file, resolved against `conf/` when relative (leave empty to use the tokenizer default) |
+| `agentflow.tokenizer.custom_chat_template_path` | Path to a custom chat-template file. Relative paths are looked up in `conf/`, the primary config directory, then the repository root. Leave empty to use the tokenizer default. |
 | `agentflow.tokenizer.generation_prompt_kwargs` | Extra parameters passed to the chat template when generating the prompt |
 | `agentflow.router.ip` / `port` | Router listening address; leave empty to auto-resolve the local IP, port 0 to auto-assign |
 | `agentflow.router.max_connections` | The max number of connections the Router forwards to workers |

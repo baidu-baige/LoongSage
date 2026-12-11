@@ -18,7 +18,8 @@
 #        --scorer-url http://127.0.0.1:30106,http://127.0.0.1:30107 --out /root/rlcd2_data
 #
 # 4. Train (Ray takes GPU 0-5 for training + rollout):
-#      bash examples/start.sh rlcd2/rlcd2_4b_h20_1node \
+#      python -m coda.controller.trainer \
+#        --config-path "$PWD/coda/custom/rlcd2/conf" --config-name rlcd2_4b_h20_1node \
 #        hf_model_path=/root/StartLux-Decision-v1.1-4B-AutoThink \
 #        data_source.dataset.prompt_data_path=/root/rlcd2_data/train.jsonl \
 #        data_source.dataset.eval_prompt_data_path=/root/rlcd2_data/eval_small.jsonl \
@@ -26,6 +27,10 @@
 defaults:
   - /default
   - _self_
+
+hydra:
+  searchpath:
+    - file://conf
 
 checkpoint_path: "./checkpoints"
 hf_model_path: ???
@@ -77,7 +82,7 @@ agentflow:
       parser:
         reasoning_parser: false
   tokenizer:
-    custom_chat_template_path: rlcd2/rlcd2_chat_template.jinja
+    custom_chat_template_path: rlcd2_chat_template.jinja
     generation_prompt_kwargs:
       enable_thinking: true
 

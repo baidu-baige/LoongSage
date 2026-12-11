@@ -66,7 +66,7 @@ ______________________________________________________________________
 - **[2026-11]** Added support for Inkling2-mini with the Loop Transformers architecture; see the DAPO recipe in [`conf/inkling2_mini_bf16/`](conf/inkling2_mini_bf16/)!
 - **[2026-11]** Released [v0.2.1](https://github.com/baidu-baige/LoongSage/releases/tag/v0.2.1): DeepSeek-V4.1 vision RL, ERNIE-5.5-Flash, group-level reward, and a single-GPU Countdown example!
 - **[2026-11]** Released our first official version [v0.2.0](https://github.com/baidu-baige/LoongSage/releases/tag/v0.2.0): DeepSeek-V4.1 training, PPO and SFT, image-modality RL for Qwen3-VL, and SGLang 0.5.23!
-- **[2026-10]** Added [QAT](conf/dsv41_flash/) support for DeepSeek-V4.1-Flash and a new [RLCD2 recipe](conf/rlcd2/)!
+- **[2026-10]** Added [QAT](conf/dsv41_flash/) support for DeepSeek-V4.1-Flash and a new [RLCD2 recipe](coda/custom/rlcd2/conf/rlcd2_4b_h20_1node.yaml)!
 - **[2026-10]** Our technical report [*LoongSage: A Production-Grade, High-Efficiency Agentic RL Framework for Frontier LLMs with Validated Recipes*](https://arxiv.org/abs/2610.16352) is now available on arXiv!
 - **[2026-09]** Native support for black-box agents: OpenCode, Codex, and Claude Code can now be trained with RL out of the box, with no changes to agent code (recipes in [`conf/qwen3_coder_30b_a3b/`](conf/qwen3_coder_30b_a3b/))!
 - **[2026-08]** LoongSage is officially open-sourced!
@@ -95,7 +95,7 @@ ______________________________________________________________________
 
 The training side loads models through Megatron-Bridge `AutoBridge`, and the rollout side serves them with SGLang. The framework has no per-model adaptation code, so in principle any model supported by both Megatron-Bridge and SGLang can be trained. Models outside the list below may need their parallelism and memory settings tuned.
 
-The following models have been validated with the recipes under [`conf/`](conf/):
+The following models have been validated with recipes under [`conf/`](conf/) and [`coda/custom/`](coda/custom/).
 
 | Model | Recipes | Hardware (nodes × 8 GPUs) |
 | :--- | :--- | :--- |
@@ -110,8 +110,8 @@ The following models have been validated with the recipes under [`conf/`](conf/)
 | Qwen3.8-27B | [`qwen3.8_27b/`](conf/qwen3.8_27b/): DAPO, mini-SWE | H20 × 1 |
 | Inkling2-mini (BF16) | [`inkling2_mini_bf16/`](conf/inkling2_mini_bf16/): DAPO | H20 × 1 |
 | Qwen3-4B | [`qwen3_4b/`](conf/qwen3_4b/): DAPO, SFT | H800 × 1, H20 × 1 |
-| Qwen3-0.6B | [`qwen3_0_6b/`](conf/qwen3_0_6b/): Countdown | 1 GPU |
-| StartLux-Decision-v1.1-4B-AutoThink | [`rlcd2/`](conf/rlcd2/): RLCD2 | H20 × 1 |
+| Qwen3-0.6B | [Countdown](coda/custom/countdown/conf/countdown_1gpu.yaml) | 1 GPU |
+| StartLux-Decision-v1.1-4B-AutoThink | [RLCD2](coda/custom/rlcd2/conf/rlcd2_4b_h20_1node.yaml) | H20 × 1 |
 
 QAT (`trainer.qat`) currently supports DeepSeek-V4.1 (weight and activation QAT) and ERNIE-5.5-Flash (weight QAT only). Other models train in BF16.
 
