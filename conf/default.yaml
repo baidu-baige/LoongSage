@@ -27,7 +27,7 @@ data_source:
   dataset:
     # Path to the prompt dataset file (.jsonl or .parquet), or to a directory containing such files
     # (all of them are read, in sorted path order).
-    # Supports an optional row-slice suffix, e.g. "data.jsonl@[0:1000]".
+    # Supports an optional row-slice suffix, e.g. "data.jsonl@[0:1000]" or "data.jsonl@[-100:]" (last 100 rows).
     prompt_data_path: ???
     # Path to this source's eval split, in the same format as prompt_data_path.
     # Null disables eval for this source; eval also requires rollout.eval.interval > 0.

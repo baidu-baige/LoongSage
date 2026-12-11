@@ -344,7 +344,7 @@ Fields covered in this section:
 | Config | Default | Description |
 | --- | --- | --- |
 | `data_source` / `data_sources` | `[${data_source}]` | single-source template / the list actually used |
-| `data_source.dataset.prompt_data_path` | required | prompt data file or directory; `@[start:stop]` slicing supported |
+| `data_source.dataset.prompt_data_path` | required | prompt data file or directory; `@[start:stop]` slicing supported (e.g. `@[-100:]` for the last 100 rows) |
 | `data_source.dataset.input_key` / `label_key` | required | prompt / label column names |
 | `data_source.num_prompts_per_step` | `64` | prompt groups dispatched per data source per step |
 | `data_source.num_trajectories_per_prompt` | `8` | trajectories sampled per prompt group |
