@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from collections.abc import Mapping
+from types import SimpleNamespace
 from typing import Any
 
 from coda.agentflow.utils import spawn_process_pool
@@ -32,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 _PROCESS_TOKENIZER: Any = None
 DEFAULT_THINK_TAGS = ("<think>", "</think>")
+_PARSER_ATTRS = ("reasoning_parser", "tool_call_parser")
 DEEPSEEK_V4_MODEL_FAMILY = DEEPSEEK_V4_MODEL_TYPE
 DEEPSEEK_V41_MODEL_FAMILY = DEEPSEEK_V41_MODEL_TYPE
 # DeepSeek checkpoints ship no Jinja chat template; deepseek-recipe renders them instead.
@@ -43,6 +45,47 @@ DEEPSEEK_IMAGE_PLACEHOLDER = "<｜deepseek_image｜>"
 # Probe messages: the prefixes are read off their renders.
 _EMPTY_SYSTEM = {"role": "system", "content": ""}
 _EMPTY_USER = {"role": "user", "content": ""}
+
+
+def detect_parser_names(
+    tokenizer: Any,
+    model_path: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Detect SGLang reasoning and tool-call parser names for a tokenizer."""
+    from sglang.srt.parser.template_detection import (
+        REASONING_PARSER_RULES,
+        TOOL_CALL_PARSER_RULES,
+        _architecture_auto_parsers,
+        build_detection_context,
+        detect_reasoning_pattern,
+        match_rules,
+    )
+
+    template = getattr(tokenizer, "chat_template", None)
+    force_reasoning, reasoning_config = detect_reasoning_pattern(template)
+    context = build_detection_context(template, tokenizer, reasoning_config, force_reasoning)
+    if context is not None:
+        return (
+            match_rules(context, REASONING_PARSER_RULES, "reasoning parser"),
+            match_rules(context, TOOL_CALL_PARSER_RULES, "tool-call parser"),
+        )
+
+    model_path = model_path or getattr(tokenizer, "name_or_path", None)
+    if not model_path:
+        return None, None
+
+    stub = SimpleNamespace(
+        model_path=model_path,
+        trust_remote_code=True,
+        revision=None,
+        model_config_parser="auto",
+    )
+    try:
+        detected = _architecture_auto_parsers(stub, _PARSER_ATTRS)
+    except Exception as exc:
+        logger.warning("Architecture-based parser detection failed for %s: %s", model_path, exc)
+        return None, None
+    return detected.get("reasoning_parser"), detected.get("tool_call_parser")
 
 
 def _deepseek_v4_thinking_mode(generation_prompt_kwargs: Mapping[str, Any]) -> str:
@@ -789,9 +832,7 @@ def create_tokenizer_manager(
 
     custom_chat_template = _load_chat_template(tokenizer_config.custom_chat_template_path)
     generation_prompt_kwargs = dict(tokenizer_config.generation_prompt_kwargs or {})
-    think_tags = getattr(tokenizer_config, "think_tags", None) or getattr(tokenizer_config, "thought_words", None)
-    if think_tags is not None:
-        think_tags = tuple(think_tags)
+    configured_think_tags = getattr(tokenizer_config, "think_tags", None)
     manager_config = tokenizer_config.manager
     mode = str(manager_config.mode).strip().lower() if manager_config else "thread"
     default_workers = min(4, os.cpu_count() or 1)
@@ -806,6 +847,25 @@ def create_tokenizer_manager(
         model_path,
     )
     tokenizer = load_tokenizer(model_path, custom_chat_template)
+    if configured_think_tags is None:
+        reasoning_parser_name, _ = detect_parser_names(tokenizer, model_path)
+        if reasoning_parser_name:
+            from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+            reasoning_parser = ReasoningParser(
+                model_type=reasoning_parser_name,
+                stream_reasoning=False,
+            )
+            detector = reasoning_parser.detector
+            think_tags = (
+                detector.think_start_token,
+                detector.think_end_token,
+            )
+            logger.info("Auto-detected reasoning tags: %r", think_tags)
+        else:
+            think_tags = None
+    else:
+        think_tags = tuple(configured_think_tags)
 
     if mode == "thread":
         manager: BaseTokenizerManager = ThreadedTokenizerManager(
