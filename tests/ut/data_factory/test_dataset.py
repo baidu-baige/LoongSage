@@ -125,6 +125,25 @@ class TestGsm8kPreProcess(unittest.TestCase):
         self.assertEqual(data["prompt"][1]["content"], "A1")
         self.assertIn(self.HINT, data["prompt"][2]["content"])
 
+    def test_list_content_gets_one_text_part(self):
+        part = {"type": "text", "text": "What is 2 + 2?"}
+        reply = [{"type": "text", "text": "4"}]
+        data = gsm8k_pre_process(
+            {"prompt": [
+                {"role": "user", "content": [part]},
+                {"role": "assistant", "content": reply},
+            ]},
+            "prompt",
+        )
+        self.assertEqual(
+            data["prompt"][0]["content"],
+            [part, {
+                "type": "text",
+                "text": "\nProvide the final answer in the format:\n#### <your_answer>",
+            }],
+        )
+        self.assertEqual(data["prompt"][1]["content"], [{"type": "text", "text": "4"}])
+
     def test_missing_prompt_key_is_noop(self):
         data = gsm8k_pre_process({"other": "x"}, "question")
         self.assertEqual(data, {"other": "x"})
