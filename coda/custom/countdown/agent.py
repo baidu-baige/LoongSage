@@ -1,4 +1,4 @@
-"""Countdown numbers-game agent: multi-turn tool loop with a local calculator (GSM8K tool protocol)."""
+"""Countdown numbers-game agent with a local calculator."""
 
 from __future__ import annotations
 
@@ -9,11 +9,8 @@ from typing import Any
 
 from coda.agentflow.agent import register_agent
 from coda.agentflow.agent.base_agent import BaseAgent
-from coda.agentflow.agent.gsm8k.gsm8k_agent import (
-    calculator_tool,
-    parse_tool_calls_from_text,
-)
 from coda.agentflow.utils import ContextLengthExceededError
+from coda.custom.countdown.tools import calculator_tool, parse_tool_calls_from_text
 from coda.reward.reward import Reward
 
 logger = logging.getLogger(__name__)

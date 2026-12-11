@@ -34,3 +34,17 @@ coda/custom/
 reward、agent、sandbox、algorithms 这四个内建包各自也会扫描本包，所以把实现放到 [coda/reward/functions/](../../coda/reward/functions/)、[coda/agentflow/agent/](../../coda/agentflow/agent/)、[coda/agentflow/sandbox/](../../coda/agentflow/sandbox/)、[coda/algorithms/](../../coda/algorithms/) 下同样会被发现 —— 内置实现就放在那里，阅读时可作参考。
 
 新增自己的扩展推荐统一用 `coda/custom/`：一个目录覆盖全部扩展点，且不与框架代码混在一起。
+
+## 4. 将训练配方放在扩展目录中
+
+将自定义训练配方及其所需的辅助文件放在扩展的 `conf/` 目录中。若要继承框架的默认配置，在配方的 `defaults` 列表中添加 `/default`，并在 `hydra.searchpath` 中添加 `file://conf`。
+
+从仓库根目录启动，并将配方目录的绝对路径传给 Hydra。以下命令会输出合并后的 Countdown 配置。
+
+```bash
+python -m coda.controller.trainer \
+  --config-path "$PWD/coda/custom/countdown/conf" \
+  --config-name countdown_1gpu --cfg job
+```
+
+完整的训练命令见 [Countdown](../../coda/custom/countdown/conf/countdown_1gpu.yaml) 和 [RLCD2](../../coda/custom/rlcd2/conf/rlcd2_4b_h20_1node.yaml) 的配方文件开头。辅助文件的相对路径依次在项目 `conf/`、主配方所在目录和仓库根目录中查找。

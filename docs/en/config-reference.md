@@ -91,8 +91,8 @@ Sandbox backend configuration belongs to a data source. Set it on the single-sou
 | `sandbox.command_exec_timeout_seconds` | not set | Timeout for one command inside the sandbox (seconds). | Backend-specific; the built-in K8s fallback is 120 seconds. |
 | `sandbox.sandbox_creation_timeout_seconds` | not set | Sandbox-instance creation timeout (seconds). | Backend-specific; the built-in K8s fallback is 120 seconds. |
 | `sandbox.working_dir` | not set | Default working directory inside the sandbox. | Backend default: `/rl-sandbox` for K8s, `/testbed` for Docker. An agent may override it per command. |
-| `sandbox.kubeconfig` | not set | Path to the K8s kubeconfig. | Relative paths resolve against the project `conf/` directory; absolute paths are used as-is. Applies to `type: k8s`. |
-| `sandbox.pod_manifest_path` | not set | Path to the K8s sandbox pod template. | Relative paths resolve against the project `conf/` directory; absolute paths are used as-is. Applies to `type: k8s`. |
+| `sandbox.kubeconfig` | not set | Path to the K8s kubeconfig. | Relative paths are looked up in `conf/`, the primary config directory (when available), and the repository root, in that order. Applies to `type: k8s`. |
+| `sandbox.pod_manifest_path` | not set | Path to the K8s sandbox pod template. | Uses the same lookup order as `sandbox.kubeconfig`. Applies to `type: k8s`. |
 
 `SandboxClient` is a stateless backend connector: `create()` returns an ID, while `execute()` and `delete()` receive that ID explicitly. Sandbox agents use the injected client and ID directly, creating on first use when the ID is `None`. AgentFlow retains the ID for partial resume and deletes it at terminal state. A reward with `prepare_sandbox()` is prepared before agent execution.
 
@@ -175,7 +175,7 @@ Agent-side Router and tokenizer settings, plus framework-level trajectory dumpin
 
 | Field | Default | Description | Constraints |
 | --- | --- | --- | --- |
-| `agentflow.tokenizer.custom_chat_template_path` | `null` | Path to a Jinja2 chat-template file. Relative paths resolve against `conf/` (e.g. `chat_template/my_model.jinja`, a file you add yourself); absolute paths are used as-is. | To control thinking mode, use `generation_prompt_kwargs` — do NOT rely on string substitution. |
+| `agentflow.tokenizer.custom_chat_template_path` | `null` | Path to a Jinja2 chat-template file. Relative paths are looked up in `conf/`, the primary config directory, and the repository root, in that order. Absolute paths are used as-is. | Use `generation_prompt_kwargs` to control thinking mode. |
 | `agentflow.tokenizer.generation_prompt_kwargs` | `{}` | kwargs forwarded to the tokenizer's `apply_chat_template`. | Common use: enable thinking with `enable_thinking: true`. |
 | `agentflow.tokenizer.manager.mode` | `thread` | Tokenizer concurrency mode. | Currently `thread` is the primary mode. |
 | `agentflow.tokenizer.manager.num_workers` | `8` | Number of concurrent tokenize workers. | Tune with rollout concurrency and CPU count. |

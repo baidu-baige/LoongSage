@@ -91,8 +91,8 @@ Sandbox 后端配置属于数据源，可在单数据源模板 `data_source.sand
 | `sandbox.command_exec_timeout_seconds` | 未设置 | sandbox 内单次命令执行超时（秒）。 | 由后端决定；内置 K8s 后端的兜底值为 120 秒。 |
 | `sandbox.sandbox_creation_timeout_seconds` | 未设置 | sandbox 实例创建超时（秒）。 | 由后端决定；内置 K8s 后端的兜底值为 120 秒。 |
 | `sandbox.working_dir` | 未设置 | sandbox 内默认工作目录。 | K8s 后端默认 `/rl-sandbox`，Docker 后端默认 `/testbed`；agent 调用可按命令覆盖。 |
-| `sandbox.kubeconfig` | 未设置 | K8s 集群 kubeconfig 路径。 | 相对路径按项目 `conf/` 目录解析，绝对路径原样使用；仅 `type: k8s`。 |
-| `sandbox.pod_manifest_path` | 未设置 | K8s sandbox pod 模板路径。 | 相对路径按项目 `conf/` 目录解析，绝对路径原样使用；仅 `type: k8s`。 |
+| `sandbox.kubeconfig` | 未设置 | K8s 集群 kubeconfig 路径。 | 相对路径依次在 `conf/`、主配置所在目录（可用时）和仓库根目录中查找。仅适用于 `type: k8s`。 |
+| `sandbox.pod_manifest_path` | 未设置 | K8s sandbox pod 模板路径。 | 查找顺序与 `sandbox.kubeconfig` 相同。仅适用于 `type: k8s`。 |
 
 `SandboxClient` 是无实例状态的后端连接器：`create()` 返回 ID，`execute()` / `delete()` 显式接收该 ID。sandbox agent 直接使用注入的 client 和 ID，仅在 ID 为 `None` 时创建；AgentFlow 保留 ID 供 partial resume 使用，并在终态删除。定义了 `prepare_sandbox()` 的 reward 会在 agent 执行前完成准备。
 
@@ -175,7 +175,7 @@ Agent 侧的 Router 与 tokenizer，以及 trajectory dump 等框架级能力。
 
 | 参数 | 默认 | 说明 | 约束 |
 | --- | --- | --- | --- |
-| `agentflow.tokenizer.custom_chat_template_path` | `null` | 自定义 chat template 文件路径（Jinja2）。相对路径按 `conf/` 目录解析（如自行添加的 `chat_template/my_model.jinja`），绝对路径原样使用。 | 想控制思考模式请用 `generation_prompt_kwargs`，不要用字符串替换。 |
+| `agentflow.tokenizer.custom_chat_template_path` | `null` | 自定义 chat template 文件路径（Jinja2）。相对路径依次在 `conf/`、主配置所在目录和仓库根目录中查找，绝对路径原样使用。 | 用 `generation_prompt_kwargs` 控制思考模式。 |
 | `agentflow.tokenizer.generation_prompt_kwargs` | `{}` | 透传给 tokenizer `apply_chat_template` 的关键字参数。 | 常见用法：开启think `enable_thinking: true`。 |
 | `agentflow.tokenizer.manager.mode` | `thread` | Tokenizer 并发模式。 | 目前主要使用 `thread`。 |
 | `agentflow.tokenizer.manager.num_workers` | `8` | 并发 tokenize 的 worker 数。 | 与 rollout 并发和 CPU 数相关。 |

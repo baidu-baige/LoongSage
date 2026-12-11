@@ -193,9 +193,8 @@ def _load_chat_template(template_path: str | None) -> str | None:
     """Read a Jinja2 chat template from a config-declared path.
 
     Args:
-        template_path: Path to the template file, either absolute or relative to the project
-                       `conf/` directory (e.g. `chat_template/bcp.jinja`).  Empty/`None` keeps
-                       the tokenizer's built-in template.
+        template_path: Absolute or config-relative template path (see `resolve_conf_path`).
+                       Empty/`None` keeps the tokenizer's built-in template.
 
     Returns:
         The template text, or `None` when no path is configured.

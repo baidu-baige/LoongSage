@@ -58,6 +58,8 @@ include = ["coda*"]
 
 [tool.setuptools.package-data]
 "coda.agentflow.agent" = ["*/*.md"]
+"coda.custom.countdown" = ["conf/*.yaml"]
+"coda.custom.rlcd2" = ["conf/*.yaml", "conf/*.jinja"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/ut"]

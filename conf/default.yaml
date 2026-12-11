@@ -170,8 +170,7 @@ agentflow:
 
   tokenizer:
     # Path to a Jinja2 chat-template file that overrides the tokenizer's built-in template.
-    # Relative paths resolve against this conf/ directory (e.g. chat_template/my_model.jinja,
-    # a file you add yourself); absolute paths are used as-is.
+    # Relative paths are looked up in conf/, the primary config directory, then the repository root.
     # Null (default): keep the tokenizer's own chat template.
     custom_chat_template_path: null
     # Extra kwargs passed to apply_chat_template. Use enable_thinking: true/false to control

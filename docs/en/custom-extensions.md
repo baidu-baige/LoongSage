@@ -34,3 +34,17 @@ If a module fails to import — a missing third-party dependency, for instance �
 The reward, agent, sandbox, and algorithms packages each also scan themselves, so an implementation placed in [coda/reward/functions/](../../coda/reward/functions/), [coda/agentflow/agent/](../../coda/agentflow/agent/), [coda/agentflow/sandbox/](../../coda/agentflow/sandbox/), or [coda/algorithms/](../../coda/algorithms/) is discovered as well — that is where the built-in implementations live, and they are worth reading as references.
 
 For your own extensions, prefer `coda/custom/`: one directory covers every extension point and keeps your code out of the framework tree. 
+
+## 4. Keep Recipes With the Extension
+
+Put a custom recipe and any auxiliary files it needs in the extension's `conf/` directory. To inherit the framework defaults, include `/default` in the recipe's `defaults` list and add `file://conf` to `hydra.searchpath`.
+
+Launch from the repository root and pass the absolute recipe directory to Hydra. For example, this command prints the composed Countdown config:
+
+```bash
+python -m coda.controller.trainer \
+  --config-path "$PWD/coda/custom/countdown/conf" \
+  --config-name countdown_1gpu --cfg job
+```
+
+See the [Countdown](../../coda/custom/countdown/conf/countdown_1gpu.yaml) and [RLCD2](../../coda/custom/rlcd2/conf/rlcd2_4b_h20_1node.yaml) recipe headers for the full training commands. Relative auxiliary paths are looked up in the project `conf/`, the primary recipe directory, and the repository root, in that order.

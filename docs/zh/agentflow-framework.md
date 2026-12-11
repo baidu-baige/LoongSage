@@ -232,7 +232,7 @@ AgentFlow 相关配置集中在 `agentflow.*`、`rollout.*`、`data_sources[*]` 
 | `data_sources[i].sandbox.command_exec_timeout_seconds` / `sandbox_creation_timeout_seconds` | 命令执行 / pod 创建超时 |
 | `data_sources[i].sandbox.kubeconfig` / `pod_manifest_path` | K8s sandbox 的 kubeconfig 与 pod manifest 路径 |
 | `agentflow.tokenizer.manager.mode` / `num_workers` | TokenizerManager 后端（`thread`/`process`）与并发数 |
-| `agentflow.tokenizer.custom_chat_template_path` | 自定义 chat template 文件路径，相对路径按 `conf/` 解析（留空用 tokenizer 默认） |
+| `agentflow.tokenizer.custom_chat_template_path` | 自定义 chat template 文件路径。相对路径依次在 `conf/`、主配置所在目录和仓库根目录中查找。留空使用 tokenizer 默认模板。 |
 | `agentflow.tokenizer.generation_prompt_kwargs` | 生成 prompt 时透传给 chat template 的额外参数 |
 | `agentflow.router.ip` / `port` | Router 监听地址；留空自动解析本机 IP、端口 0 自动分配 |
 | `agentflow.router.max_connections` | Router 向 worker 转发的最大连接数 |

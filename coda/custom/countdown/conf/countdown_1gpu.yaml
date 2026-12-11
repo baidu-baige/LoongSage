@@ -6,13 +6,18 @@
 #   hf download Jiayi-Pan/Countdown-Tasks-3to4 --repo-type=dataset \
 #     --local-dir /root/Countdown-Tasks-3to4
 #
-# Launch:
-#   bash examples/start.sh qwen3_0_6b/countdown_1gpu \
+# Launch from the repository root:
+#   python -m coda.controller.trainer \
+#     --config-path "$PWD/coda/custom/countdown/conf" --config-name countdown_1gpu \
 #     hf_model_path=/root/Qwen3-0.6B \
 #     data_source.dataset.prompt_data_path=/root/Countdown-Tasks-3to4
 defaults:
   - /default
   - _self_
+
+hydra:
+  searchpath:
+    - file://conf
 
 checkpoint_path: "./checkpoints"
 hf_model_path: ???
