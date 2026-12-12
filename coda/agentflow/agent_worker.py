@@ -198,7 +198,8 @@ class AgentWorkerPool:
         self._num_workers = int(num_workers)
         self._max_concurrency = int(max_concurrency)
         self._worker_cls = ray.remote(AgentWorker).options(
-            runtime_env={"env_vars": forwarded_env_vars()}
+            max_concurrency=self._max_concurrency,
+            runtime_env={"env_vars": forwarded_env_vars()},
         )
         self._workers = [self._new_worker() for _ in range(self._num_workers)]
         self._inflight = [0] * self._num_workers
