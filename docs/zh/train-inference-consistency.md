@@ -58,7 +58,7 @@ rollout:
   sglang_args:
     json_model_override_args: '{"vision_n_layers": 0}'  # 以纯文本模型启动，否则 R3 拿不到路由
     moe_runner_backend: flashinfer_mxfp4
-    flashinfer_mxfp4_moe_precision: bf16                # experts 为 W4A16，B200 上默认是 W4A8
+    flashinfer_mxfp4_moe_precision: bf16                # experts 为 W4A16，NVIDIA SM100 GPUs 上默认是 W4A8
     disable_shared_experts_fusion: true                 # shared experts 作为 dense FP8 linear 运行
 trainer:
   qat: true

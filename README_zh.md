@@ -100,8 +100,8 @@ ______________________________________________________________________
 
 | 模型 | 配方 | 硬件（节点数 × 8 卡） |
 | :--- | :--- | :--- |
-| DeepSeek-V4-Flash（BF16） | [`dsv4_flash_bf16/`](conf/dsv4_flash_bf16/)：DAPO、SWE | H20 × 6–8，GB200 × 8 |
-| DeepSeek-V4.1-Flash（BF16） | [`dsv41_flash_bf16/`](conf/dsv41_flash_bf16/)：DAPO、SWE | B200 × 5–6，H20 × 6 |
+| DeepSeek-V4-Flash（BF16） | [`dsv4_flash_bf16/`](conf/dsv4_flash_bf16/)：DAPO、SWE | H20 × 6–8 |
+| DeepSeek-V4.1-Flash（BF16） | [`dsv41_flash_bf16/`](conf/dsv41_flash_bf16/)：DAPO、SWE | NVIDIA SM100 GPUs × 5–6 节点，H20 × 6 |
 | DeepSeek-V4.1-Flash（原始 FP8/MXFP4 权重，QAT） | [`dsv41_flash/`](conf/dsv41_flash/)：DAPO、SWE、SFT、GRPO（geo3k 单图、MMRB 多图） | H20 × 6 |
 | ERNIE-5.5-Flash（BF16） | [`ernie55_flash_bf16/`](conf/ernie55_flash_bf16/)：DAPO、GSM8K | H20 × 6 |
 | ERNIE-5.5-Flash（原始 FP8/MXFP4 权重，权重 QAT） | [`ernie55_flash/`](conf/ernie55_flash/)：DAPO | H20 × 6 |

@@ -16,7 +16,7 @@ ray status
 
 几点说明：
 
-- 脚本默认按 8 卡节点启动，GB200 等 4 卡节点用 `NUM_GPUS=4` 覆盖。
+- 脚本默认按 8 卡节点启动，4 卡节点用 `NUM_GPUS=4` 覆盖。
 - 多机训练时，请确保每个节点能以相同路径访问模型和数据集，可在各节点分别下载，或统一挂载共享存储。下文以 `/root/...` 为例，修改目录时请同步更新相关命令。
 - 单机训练（`colocate` 单节点预设）不需要 Ray 集群，可直接执行下面的任务。
 
@@ -518,10 +518,10 @@ checkpoint_path/
 | | `opencode_h20_4node` | Qwen3-Coder-30B-A3B | OpenCode（R2E-Gym）（任务五）| 4 节点 xH20 |
 | | `codex_h20_4node` | Qwen3-Coder-30B-A3B | Codex（R2E-Gym）（任务六）| 4 节点 xH20 |
 | | `claude_code_h20_2node` | Qwen3-Coder-30B-A3B | Claude Code（R2E-Gym）（任务七）| 2 节点 xH20 |
-| `conf/dsv4_flash_bf16/` | `swe_h20_8node` / `swe_gb200_8node` | DeepSeek-V4-Flash-BF16 | SWE（任务四）| 8xH20 / 8xGB200 |
-| | `dapo_h20_6node` / `dapo_gb200_8node` | DeepSeek-V4-Flash-BF16 | DAPO 数学 | 6xH20 / 8xGB200 |
-| `conf/dsv41_flash_bf16/` | `dapo_b200_5node` | DeepSeek-V4.1-Flash-BF16 | DAPO 数学 | 5 节点 xB200 |
-| | `swe_b200_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE（R2E-Gym）| 6 节点 xB200 |
+| `conf/dsv4_flash_bf16/` | `swe_h20_8node` | DeepSeek-V4-Flash-BF16 | SWE（任务四）| 8xH20 |
+| | `dapo_h20_6node` | DeepSeek-V4-Flash-BF16 | DAPO 数学 | 6xH20 |
+| `conf/dsv41_flash_bf16/` | `dapo_sm100_5node` | DeepSeek-V4.1-Flash-BF16 | DAPO 数学 | 5 节点 × NVIDIA SM100 GPUs |
+| | `swe_sm100_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE（R2E-Gym）| 6 节点 × NVIDIA SM100 GPUs |
 | | `swe_h20_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE（R2E-Gym）| 6 节点 xH20 |
 | `conf/dsv41_flash/` | `dapo_h20_6node` | DeepSeek-V4.1-Flash（原始权重，QAT） | DAPO 数学 | 6 节点 xH20 |
 | | `swe_h20_6node` | DeepSeek-V4.1-Flash（原始权重，QAT） | mini-SWE（R2E-Gym）| 6 节点 xH20 |
