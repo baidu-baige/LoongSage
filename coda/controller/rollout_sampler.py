@@ -95,7 +95,7 @@ def _accumulate_ds_metrics(bucket: dict, traj_group: TrajectoryGroup, data_sourc
             bucket["extra"].setdefault(spec, []).append(value)
 
 
-def _summary_metrics(bucket: dict, key_prefix: str) -> dict[str, float]:
+def _summary_metrics(bucket: dict, key_prefix: str) -> dict[str, int | float]:
     """Summarize one bucket into ``{key_prefix}<metric>`` reward / turn / response stats.
 
     Every statistic is scoped to the given bucket, so the caller controls the scope by
@@ -107,7 +107,7 @@ def _summary_metrics(bucket: dict, key_prefix: str) -> dict[str, float]:
     globally only, by the caller.
     """
     n = len(bucket["rewards"])
-    summary: dict[str, float] = {}
+    summary: dict[str, int | float] = {}
     if n > 0:
         for name, field in (("reward", "rewards"),
                             ("response_length", "response_len"),

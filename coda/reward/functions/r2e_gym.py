@@ -315,6 +315,8 @@ class R2EGymReward(RewardFunction):
                         "matched": 0,
                         "reason": "evaluation_assets_modified",
                         "asset_check": restore_output[:1000],
+                        "metric/mean/r2e_test_pass_ratio": 0.0,
+                        "metric/sum/r2e_assets_modified": 1,
                     }
                 )
                 return Reward(final_reward=0.0, extra_info=extra)
@@ -333,8 +335,16 @@ class R2EGymReward(RewardFunction):
         actual = _parse_pytest_log(stdout)
         matched = sum(1 for k, v in expected.items() if actual.get(k) == v)
         score = 1.0 if matched == len(expected) else 0.0
+        # Empty ``expected`` scores 1.0 above; keep the ratio consistent with it.
+        pass_ratio = matched / len(expected) if expected else 1.0
 
-        extra.update({"actual": actual, "rc": rc, "matched": matched})
+        extra.update({
+            "actual": actual,
+            "rc": rc,
+            "matched": matched,
+            "metric/mean/r2e_test_pass_ratio": pass_ratio,
+            "metric/sum/r2e_assets_modified": 0,
+        })
         logger.info(
             "R2EGymReward %s: score=%.1f  matched=%d/%d",
             meta.get("instance_id", "?"), score, matched, len(expected),
