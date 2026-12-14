@@ -102,18 +102,18 @@ checkpoint 里只有 `activation_scheme: dynamic`，不包含激活 scale，所�
 
 对齐到什么程度：两侧使用的量化函数相同，但 GEMM 结果不会逐位相同。SGLang 的 FP8 kernel 以 fp32 累加 `q_x·q_w·s_x·s_w`，Megatron 用反量化后的 bf16 做 GEMM，两者累加顺序和 kernel 不同；上游层的数值也存在差异。
 
-**临时开关 `CODA_QAT_DISABLE_ACT`**。实测在 DeepSeek-V4.1 上，激活 QAT 会让 `train/is_approx_k3_kl` 变大：H20 完整模型约 +25%，B200 toy 约 +27%。原因是训推两侧的激活差异逐层累积，超过约 1% 后，fake-quant 反而多出一份量化误差。在查清差异来源之前，可以在 `trainer.env_vars` 中设置 `CODA_QAT_DISABLE_ACT: "1"`，只保留权重 QAT。值必须写成字符串，否则 Ray 的 runtime_env 会报类型错误。启动日志会打印 `[QAT] activation QAT disabled by CODA_QAT_DISABLE_ACT=1, weight QAT only`。这个开关是临时的，找到原因后会删除。
+**临时开关 `CODA_QAT_DISABLE_ACT`**。实测在 DeepSeek-V4.1 上，激活 QAT 会让 `train/is_approx_k3_kl` 变大：H20 完整模型约 +25%，NVIDIA SM100 GPUs toy 约 +27%。原因是训推两侧的激活差异逐层累积，超过约 1% 后，fake-quant 反而多出一份量化误差。在查清差异来源之前，可以在 `trainer.env_vars` 中设置 `CODA_QAT_DISABLE_ACT: "1"`，只保留权重 QAT。值必须写成字符串，否则 Ray 的 runtime_env 会报类型错误。启动日志会打印 `[QAT] activation QAT disabled by CODA_QAT_DISABLE_ACT=1, weight QAT only`。这个开关是临时的，找到原因后会删除。
 
 ### 3.5 各硬件上 rollout 的实际数值路径
 
-| | H20 (SM90) | B200 (SM100) |
+| | H20 (SM90) | NVIDIA SM100 GPUs |
 |---|---|---|
 | dense FP8 32x32 | `Fp8LinearMethod`，Triton block-FP8 GEMM，W8A8 | SGLang 自动选择 `flashinfer_cutedsl`，以 MXFP8 方式执行（32x32 scale 无损映射为逐行 e8m0）。MXFP8 激活量化与 QAT hook 的输出逐字节相同 |
 | wo_a | 加载时反量化为 bf16 | 同 H20 |
 | routed experts MXFP4 | `Mxfp4FlashinferCutlassMoE`，W4A16 | `Mxfp4FlashinferTrtllmMoE`。默认是 W4A8，必须设置 `flashinfer_mxfp4_moe_precision=bf16` 才是 W4A16 |
 | shared experts | dense FP8 linear（`disable_shared_experts_fusion`），TP1（2304/16 无法按 32 对齐） | 同 H20 |
 
-B200 上 dense 层没有使用 Triton。原因：单个 GEMM 慢 5–15 倍；另外整模型以 triton 后端启动时会崩溃。
+NVIDIA SM100 GPUs 上 dense 层没有使用 Triton。原因：单个 GEMM 慢 5–15 倍；另外整模型以 triton 后端启动时会崩溃。
 
 ### 3.6 权重同步编码
 
@@ -232,17 +232,17 @@ trainer:
 | `SGLANG_SHARED_EXPERT_TP1=1` | 是 | shared experts 的中间维度是 2304，TP16 时每卡 144，不是 32 的倍数，无法按 32x32 块切分；不切分则保持完整的块 |
 | `json_model_override_args: {"vision_n_layers": 0}` | 是 | 以纯文本模型启动，否则 R3 拿到的 expert id 全为 0，见 7.2 |
 | `moe_runner_backend: flashinfer_mxfp4` | 是 | patch 中的 MXFP4 原地热更新只实现了这个后端（SM90 cutlass、SM100 trtllm） |
-| `flashinfer_mxfp4_moe_precision: bf16` | 是（B200） | 见下文 |
+| `flashinfer_mxfp4_moe_precision: bf16` | 是（NVIDIA SM100 GPUs） | 见下文 |
 | `disable_shared_experts_fusion: true` | 是 | 不开时 shared experts 会并入 routed MoE 一起运行，数值路径变了；开启后作为 dense FP8 linear 运行，和训练侧的激活 hook 对应 |
 | `SGLANG_OPT_FP8_WO_A_GEMM=0` | 当前版本不必需，防御性保留 | 见下文 |
 | `SGLANG_OPT_FUSE_WQA_WKV=0` | 不必需 | 见下文 |
 
 **`flashinfer_mxfp4_moe_precision: bf16`**。这个参数决定 MXFP4 experts 的激活精度，SGLang 默认值是 `default`，在两种硬件上含义不同：
 
-- SM100（B200），`Mxfp4FlashinferTrtllmMoEMethod`：`default` 会先用 `_prepare_flashinfer_mxfp8_activations` 把 expert 输入量化成 MXFP8，也就是 W4A8；`bf16` 时直接传入 bf16 输入，是 W4A16（`moe_runner/flashinfer_trtllm.py` 中 `_fused_experts_flashinfer_mxfp4_sm100_trtllm_gen`）。
+- NVIDIA SM100 GPUs，`Mxfp4FlashinferTrtllmMoEMethod`：`default` 会先用 `_prepare_flashinfer_mxfp8_activations` 把 expert 输入量化成 MXFP8，也就是 W4A8；`bf16` 时直接传入 bf16 输入，是 W4A16（`moe_runner/flashinfer_trtllm.py` 中 `_fused_experts_flashinfer_mxfp4_sm100_trtllm_gen`）。
 - SM90（H20），`Mxfp4FlashinferCutlassMoEMethod`：只有 `fp8` 才启用 Humming W4A8；`default` 和 `bf16` 都是 W4A16。
 
-训练侧没有给 experts 的输入挂激活 fake-quant，因为 expert 输入经过 token dispatch 和 grouped GEMM，hook 的位置和其他层不同，目前没有实现。所以 rollout 的 experts 必须是 W4A16，否则 rollout 多出一层激活量化误差，QAT 没有建模。adapter 统一要求 `bf16`，这样同一份配置在 H20 和 B200 上含义一致。代价是 B200 上 experts 不能用更快的 W4A8，并且会关闭只在 `default` 下生效的两个优化：routed experts 的输入预量化 stream（`deepseek_v2.py`）和 `fuse_finalize_all_reduce`。如果以后要支持 W4A8，需要在训练侧对 expert 输入加 MXFP8 fake-quant（per-token、每 32 一组、ue8m0）。
+训练侧没有给 experts 的输入挂激活 fake-quant，因为 expert 输入经过 token dispatch 和 grouped GEMM，hook 的位置和其他层不同，目前没有实现。所以 rollout 的 experts 必须是 W4A16，否则 rollout 多出一层激活量化误差，QAT 没有建模。adapter 统一要求 `bf16`，这样同一份配置在 H20 和 NVIDIA SM100 GPUs 上含义一致。代价是 NVIDIA SM100 GPUs 上 experts 不能用更快的 W4A8，并且会关闭只在 `default` 下生效的两个优化：routed experts 的输入预量化 stream（`deepseek_v2.py`）和 `fuse_finalize_all_reduce`。如果以后要支持 W4A8，需要在训练侧对 expert 输入加 MXFP8 fake-quant（per-token、每 32 一组、ue8m0）。
 
 **`SGLANG_OPT_FP8_WO_A_GEMM=0`**。这个 env 默认值为 True，开启时 wo_a 的 absorb GEMM 走 DeepGEMM `fp8_einsum`，会对 wo_a 的输入做 FP8 量化。但在 0.5.21 中，`wo_a_fp8_gemm_enabled()` 还要求 `quant_config.weight_block_size == [128, 128]`，V4.1 的块大小是 `[32, 32]`，所以无论 env 取什么值，V4.1 的 wo_a 都会在加载时（包括每次热更新）由 `_dequant_fp8_wo_a_streaming` 反量化成 bf16，输入也是 bf16。当前设置成 0 是冗余的。保留并由 adapter 校验，是为了防止以后 SGLang 支持 32x32 的 FP8 wo_a GEMM 后，wo_a 的输入悄悄变成 FP8，而训练侧的 adapter 恰好把 wo_a 排除在激活 hook 之外。真到那时，需要改 adapter，给 wo_a 也挂 hook。
 
@@ -253,7 +253,7 @@ trainer:
 - GEMM 的每一行输出只依赖对应的权重行。拼接后 kernel 可能选不同的 tile 配置，带来累加顺序上的差异，但这不属于 QAT 建模的量化误差；
 - 热更新时，`load_weights` 会缓存 wq_a/wkv 及其 scale，凑齐一对才写入，结束时检查缓存为空。coda 的整个权重同步是一次 `load_weights(channel.get_iterator())` 调用，每层的 wq_a 和 wkv 都在同一次调用里，一定能凑齐。
 
-B200 toy 上用原始 checkpoint 启动，开和关的输出逐位相同（token ids 和 logprobs）。开启后的热更新路径没有实际跑过。所以这个设置对 QAT 不是必需的，保留 0 也没有坏处；如果要去掉以换取一次 GEMM 的开销，建议先用 toy 跑一次同步对比。
+NVIDIA SM100 GPUs toy 上用原始 checkpoint 启动，开和关的输出逐位相同（token ids 和 logprobs）。开启后的热更新路径没有实际跑过。所以这个设置对 QAT 不是必需的，保留 0 也没有坏处；如果要去掉以换取一次 GEMM 的开销，建议先用 toy 跑一次同步对比。
 
 不需要设置 `load_format: dummy`，也不需要注入 quantization_config：SGLang 直接加载原始 checkpoint，后续由权重同步覆盖。
 
@@ -263,7 +263,7 @@ B200 toy 上用原始 checkpoint 启动，开和关的输出逐位相同（token
 - **vision 必须关闭**：用原始 config 启动时 `vision_n_layers>0`，SGLang MoE 改用 `vision_topk` 路由（带 VL 校正 bias `gate.bias_vl`）。这条路径不经过 routed-experts capturer，R3 拿到的 expert id 全为 0，Megatron all-to-all 报 "Split sizes doesn't match"。配方中用 `vision_n_layers: 0` 规避，规避后路由结果与 bf16 目录启动逐位相同。
 - **不训练 MTP 和 vision**：`save_hf` 写出的 MTP 和 vision 权重是原始 checkpoint 中未改动的版本。
 - **每次 save_hf 都写出完整 checkpoint**：包括未训练的部分，toy 约 100 GB，完整模型约 476 GB，请预留足够的磁盘空间。
-- **未建模的 rollout 配置**：MXFP4 W4A8（B200 默认）、FP8 wo_a GEMM、shared experts fusion、dense trtllm 后端（会 reshuffle 权重，refresh 时直接报错）、EPLB。
+- **未建模的 rollout 配置**：MXFP4 W4A8（NVIDIA SM100 GPUs 默认）、FP8 wo_a GEMM、shared experts fusion、dense trtllm 后端（会 reshuffle 权重，refresh 时直接报错）、EPLB。
 - **激活 QAT 目前是负收益**：已逐层 dump 对比过 SGLang 实际的量化输入和 Megatron 的输入，51 个 hook 与 SGLang 一一对应，没有挂错。问题出在训推激活差异逐层累积。可用 `CODA_QAT_DISABLE_ACT=1` 临时关闭激活 QAT（见 3.4）。
 
 ## 8. 代码索引

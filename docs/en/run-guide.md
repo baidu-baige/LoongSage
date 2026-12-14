@@ -19,7 +19,7 @@ ray status
 
 Notes:
 
-- Nodes default to 8 GPUs; for 4-GPU nodes such as GB200, override with `NUM_GPUS=4`.
+- Nodes default to 8 GPUs; for 4-GPU nodes, override with `NUM_GPUS=4`.
 - For multi-node training, ensure every node can reach the models and datasets at identical
   paths — download them on each node or mount shared storage. The commands below use
   `/root/...`; update the paths consistently when you use different directories.
@@ -546,10 +546,10 @@ Besides the presets used in the tasks above, `conf/` ships the following ready-t
 | | `opencode_h20_4node` | Qwen3-Coder-30B-A3B | OpenCode (R2E-Gym) (Task 5) | 4 nodes × H20 |
 | | `codex_h20_4node` | Qwen3-Coder-30B-A3B | Codex (R2E-Gym) (Task 6) | 4 nodes × H20 |
 | | `claude_code_h20_2node` | Qwen3-Coder-30B-A3B | Claude Code (R2E-Gym) (Task 7) | 2 nodes × H20 |
-| `conf/dsv4_flash_bf16/` | `swe_h20_8node` / `swe_gb200_8node` | DeepSeek-V4-Flash-BF16 | SWE (Task 4) | 8×H20 / 8×GB200 |
-| | `dapo_h20_6node` / `dapo_gb200_8node` | DeepSeek-V4-Flash-BF16 | DAPO math | 6×H20 / 8×GB200 |
-| `conf/dsv41_flash_bf16/` | `dapo_b200_5node` | DeepSeek-V4.1-Flash-BF16 | DAPO math | 5 nodes × B200 |
-| | `swe_b200_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE (R2E-Gym) | 6 nodes × B200 |
+| `conf/dsv4_flash_bf16/` | `swe_h20_8node` | DeepSeek-V4-Flash-BF16 | SWE (Task 4) | 8×H20 |
+| | `dapo_h20_6node` | DeepSeek-V4-Flash-BF16 | DAPO math | 6×H20 |
+| `conf/dsv41_flash_bf16/` | `dapo_sm100_5node` | DeepSeek-V4.1-Flash-BF16 | DAPO math | 5 nodes × NVIDIA SM100 GPUs |
+| | `swe_sm100_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE (R2E-Gym) | 6 nodes × NVIDIA SM100 GPUs |
 | | `swe_h20_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE (R2E-Gym) | 6 nodes × H20 |
 | `conf/dsv41_flash/` | `dapo_h20_6node` | DeepSeek-V4.1-Flash (original weights, QAT) | DAPO math | 6 nodes × H20 |
 | | `swe_h20_6node` | DeepSeek-V4.1-Flash (original weights, QAT) | mini-SWE (R2E-Gym) | 6 nodes × H20 |

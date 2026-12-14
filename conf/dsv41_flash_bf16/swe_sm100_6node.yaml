@@ -1,29 +1,32 @@
 # @package _global_
 #
-# DAPO math with DeepSeek-V4.1-Flash on 5-node B200 (5 x 8 = 40 GPUs).
+# mini-swe / R2E-Gym on DeepSeek-V4.1-Flash, 6 nodes with NVIDIA SM100 GPUs (6 x 8 = 48 GPUs).
 #
 # Download the model and dataset first, then convert the model to BF16 weights
 # for training:
 #
 #   hf download deepseek-ai/DeepSeek-V4.1-Flash --local-dir /root/DeepSeek-V4.1-Flash
-#   hf download Haitao999/DAPO-Math-17k-unique --repo-type=dataset --local-dir /root/dapo-math
+#   hf download R2E-Gym/R2E-Gym-Subset --repo-type=dataset --local-dir /root/R2E-Gym-Subset
 #
 #   python examples/convert_dsv41_to_bf16.py \
 #     --src /root/DeepSeek-V4.1-Flash \
 #     --dst /root/DeepSeek-V4.1-Flash-BF16
 #
-# After conversion, launch the 5-node B200 preset dsv41_flash_bf16/dapo_b200_5node:
-# bring up the Ray cluster on every node and submit the training job from the head
-# node only.
+# After conversion, prepare the kubeconfig required by the K8s sandbox used for SWE
+# rollouts. Place it at k8s/kubeconfig.yaml (the path configured by this preset), or
+# override it on the command line. Then launch the 6-node preset for NVIDIA SM100 GPUs
+# dsv41_flash_bf16/swe_sm100_6node: bring up the Ray cluster on every node and submit
+# the training job from the head node only.
 #
 #   # Run the same command on every machine
 #   bash examples/start_ray_cluster.sh <master-ip>
 #
 #   # Once the cluster is ready, run this on the head node only
-#   bash examples/start.sh dsv41_flash_bf16/dapo_b200_5node \
-#     checkpoint_path=/root/ckpt/dsv41_dapo \
+#   bash examples/start.sh dsv41_flash_bf16/swe_sm100_6node \
+#     checkpoint_path=/root/ckpt/dsv41_swe \
 #     hf_model_path=/root/DeepSeek-V4.1-Flash-BF16 \
-#     data_source.dataset.prompt_data_path=/root/dapo-math
+#     data_source.dataset.prompt_data_path=/root/R2E-Gym-Subset \
+#     data_source.sandbox.kubeconfig=/path/to/kubeconfig.yaml
 #
 # checkpoint_path and hf_model_path must live on storage that every node can reach
 # through the same path.
@@ -33,20 +36,36 @@ defaults:
 
 checkpoint_path: ???
 hf_model_path: ???
-colocate: false
+colocate: true
 total_steps: 300
 
 data_source:
   dataset:
     prompt_data_path: ???
     input_key: prompt
-    label_key: reward_model
+    label_key: label
+    metadata_key: metadata
+    data_pre_processor: r2e_gym
+  agent:
+    name: mini-swe
+    step_limit: 100
+    request_timeout: 1200
+    max_consecutive_format_errors: 10
+    # R2E-Gym images keep the testbed Python in a venv/conda env that is not on the
+    # default PATH; prepend it to every agent command.
+    shell_prefix: "source /root/.bashrc >/dev/null 2>&1 || true; export PATH=/testbed/.venv/bin:/opt/miniconda3/envs/testbed/bin:/root/.local/bin:$PATH; "
   reward:
-    name: dapo_math
-    overlong_penalty_length: 4096
-  num_prompts_per_step: 16
+    name: r2e_gym
   num_trajectories_per_prompt: 8
-  max_response_len_per_trajectory: 20480
+  num_prompts_per_step: 16
+  max_response_len_per_trajectory: 24576
+  sandbox:
+    type: k8s
+    command_exec_timeout_seconds: 600
+    sandbox_creation_timeout_seconds: 600
+    working_dir: /rl-sandbox
+    kubeconfig: k8s/kubeconfig.yaml
+    pod_manifest_path: k8s/pod_manifest.yaml
 
 rollout:
   env_vars:
@@ -60,27 +79,33 @@ rollout:
     # calls mhc_pre (hc_pre_from_prev_sublayer path), so this only skips that prewarm.
     SGLANG_OPT_USE_TILELANG_MHC_PRE: "0"
     NCCL_CUMEM_ENABLE: "1"
+  retry_limit: 3
   num_gpus_per_node: 8
   sglang_args:
-    # Engram tables in pinned host memory, one copy per node shared by its ranks
-    # (the old ENGRAM_HOST_TABLE=1 with the default LAYOUT=shared).
-    engram_config: {placement: cpu, replication: per_node}
+    # Engram tables in pinned host memory, one shard per rank (the old ENGRAM_HOST_TABLE=1, LAYOUT=per_rank).
+    engram_config: {placement: cpu}
     mem_fraction_static: 0.85
+    # Hard cap on the KV pool (final KV tokens = min(mem_fraction-profiled, this)).
+    # Also sizes the R3 routing-replay host capture buffer at ~960 B/token
+    max_total_tokens: 10000000 #10M tokens
     disable_cuda_graph: false
-    ep_size: 8
+    ep_size: 16
+    attn_dp_size: 2
     attention_backend: dsv4
     # Pin FlashMLA (V4 KV layout, which the trainer's kv_cache_roundtrip models); attention TP 1 on
     # SM100 would auto-select flashmla_mega and switch to the V41 layout.
     dsv4_attn_backend: flashmla
-    # 0.5.23 auto-enables this on TP-only V4.1; it is not numerically identical to full prefill and
-    # computes only the last SWA window rows in the tail layers, which misaligns R3 routed experts.
+    # Resolves off here (attn_dp_size != tp_size), but pin it: it is not numerically identical to full
+    # prefill and misaligns R3 routed experts in the tail layers.
     enable_decoder_swa_bounded_replay: false
     moe_runner_backend: auto
     max_running_requests: 128
   sglang_replicas:
     regular:
-      num_nodes: 1
-      num_gpus_per_replica: 8
+      num_nodes: 6
+      num_gpus_per_replica: 16
+  sampler:
+    timeout: 10800
   use_fault_tolerance: true
 
 agentflow:
@@ -93,7 +118,7 @@ agentflow:
 
 trainer:
   num_gpus_per_node: 8
-  num_nodes: 4
+  num_nodes: 6
   mini_batch_size: 128
   max_tokens_per_gpu: 20480
   micro_batch_size: 1
@@ -104,14 +129,18 @@ trainer:
   async_save: false
   nccl_timeout_minutes: 60
   gloo_timeout_minutes: 60
+  deterministic_mode: true
   env_vars:
     PYTORCH_ALLOC_CONF: "expandable_segments:True,pinned_max_cached_size_mb:32"
 
 megatron:
   model:
-    tensor_model_parallel_size: 8
-    pipeline_model_parallel_size: 4
-    context_parallel_size: 1
+    tensor_model_parallel_size: 4
+    pipeline_model_parallel_size: 6
+    # 40 layers do not divide evenly over PP=6 -> uneven split 6/7*4/6 
+    num_layers_in_first_pipeline_stage: 6
+    num_layers_in_last_pipeline_stage: 6
+    context_parallel_size: 2
     sequence_packing_scheduler: "default_dynamic_cp"
     attention_softmax_in_fp32: true
     cp_partition_mode: "contiguous"     # required for V4.1 context parallelism

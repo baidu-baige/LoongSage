@@ -58,7 +58,7 @@ rollout:
   sglang_args:
     json_model_override_args: '{"vision_n_layers": 0}'  # boot as a text-only model, otherwise R3 gets no routing
     moe_runner_backend: flashinfer_mxfp4
-    flashinfer_mxfp4_moe_precision: bf16                # W4A16 experts; the B200 default is W4A8
+    flashinfer_mxfp4_moe_precision: bf16                # W4A16 experts; W4A8 is the default on NVIDIA SM100 GPUs
     disable_shared_experts_fusion: true                 # run shared experts as dense FP8 linears
 trainer:
   qat: true
