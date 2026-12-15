@@ -110,10 +110,6 @@ class AgentWorker:
     """
 
     def __init__(self, ds_configs: dict[int, Any], max_concurrency: int, run_id: str) -> None:
-        # Registries are per-process: this Ray actor resolves agent, reward and
-        # sandbox names itself, so user extensions have to be loaded here too and
-        # not only in the driver entry point.
-        import coda.custom  # noqa: F401,PLC0415
         self._ds_configs = ds_configs
         self._contexts: dict[int, DataSourceContext] = {}
         self._max_concurrency = int(max_concurrency)

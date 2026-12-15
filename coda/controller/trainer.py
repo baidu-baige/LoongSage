@@ -687,11 +687,6 @@ def main(config: Optional[DictConfig] = None) -> None:
     logging_utils.configure_logger(level=config.log_level)
     validate_multimodal_config(config)
 
-    # Load user extensions from coda/custom/ so their @register_* decorators run
-    # before any registry lookup. Imported here rather than at module scope so a
-    # custom module is free to import any coda module.
-    import coda.custom  # noqa: F401,PLC0415
-
     # Hydra is done parsing; keep a credential passed as an override out of anything
     # that copies sys.argv (wandb records it in the run's config and metadata).
     logging_utils.redact_argv()
