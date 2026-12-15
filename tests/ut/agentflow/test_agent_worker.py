@@ -352,25 +352,23 @@ def test_worker_builds_sandbox_clients_with_the_driver_run_id(monkeypatch):
     assert seen == {"type": "k8s", "run_id": "driver-run-id"}
 
 
-def test_worker_loads_custom_extensions(monkeypatch):
-    """Registries are per-process, so the actor must import coda/custom itself.
-
-    Hiding the module is what makes this a regression test: registration is
-    process-global, so once anything in the test session has imported
-    coda/custom, the names stay resolvable whether or not the worker loads them.
-    """
+def test_worker_loads_custom_extensions_on_first_context(monkeypatch):
     import sys
+    from types import SimpleNamespace
 
-    from coda.agentflow.agent import get_agent_class
-    from coda.reward import get_reward_class
-
+    monkeypatch.setattr("coda.agentflow.agent_worker.create_sandbox_client", lambda _: None)
     monkeypatch.delitem(sys.modules, "coda.custom", raising=False)
+    cfg = SimpleNamespace(
+        agent={"name": "countdown"},
+        reward={"name": "countdown", "group_rm": False},
+        sandbox={"max_concurrency": 1},
+    )
+    worker = AgentWorker({0: cfg}, max_concurrency=1, run_id="driver-run-id")
+    assert "coda.custom" not in sys.modules
 
-    AgentWorker(ds_configs={}, max_concurrency=1, run_id="driver-run-id")
-
-    assert "coda.custom" in sys.modules
-    assert get_agent_class("countdown") is not None
-    assert get_reward_class("countdown") is not None
+    context = worker._context(0)
+    assert context.agent_class.__module__ == "coda.custom.countdown.agent"
+    assert type(context.reward_fn).__module__ == "coda.custom.countdown.reward"
 
 
 def test_dead_worker_is_replaced_only_once(caplog):
