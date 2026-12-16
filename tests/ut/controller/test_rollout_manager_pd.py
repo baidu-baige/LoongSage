@@ -122,11 +122,13 @@ class FakeEngine:
         self.label = label
         self.journal = journal
         self.meta_dicts: list[dict] = []
+        self.selectors: list[str] = []
         self.update_weights_from_channel = MagicMock()
         self.update_weights_from_channel.remote = self._update_remote
 
-    def _update_remote(self, meta_dict):
+    def _update_remote(self, meta_dict, selector="target"):
         self.meta_dicts.append(meta_dict)
+        self.selectors.append(selector)
         return {"success": True}
 
 

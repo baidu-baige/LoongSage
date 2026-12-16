@@ -537,4 +537,5 @@ checkpoint_path/
 - 训练算法（DAPO/GRPO/GSPO 等）→ [训练算法](training-algorithms.md)
 - 模型加载、保存、导出 → [模型加载与保存](model-checkpointing.md)
 - 在线策略蒸馏（MOPD）→ [在线策略蒸馏](on-policy-distillation.md)
+- 投机解码 rollout 加速 → [投机解码](speculative-decoding.md)
 - 定制 Agent / Reward / 沙箱 → [自定义 Agent](custom-agent.md) / [自定义 Reward](custom-reward.md) / [自定义沙箱](custom-sandbox.md)
