@@ -35,6 +35,8 @@ from coda.agentflow.tokenizer_manager import (
     DEEPSEEK_V4_MODEL_FAMILY,
     DEEPSEEK_V41_MODEL_FAMILY,
     ThreadedTokenizerManager,
+    create_tokenizer_manager,
+    detect_parser_names,
     _deepseek_official_family,
     _deepseek_v4_thinking_mode,
     _wrap_deepseek_v4_tokenizer,
@@ -1047,6 +1049,41 @@ QWEN3_CHAT_TEMPLATE = (
     "{% for message in messages %}<|im_start|>{{ message.role }}\n"
     "{{ message.content }}<|im_end|>\n{% endfor %}"
 )
+
+
+def test_reasoning_parser_name_is_auto_detected_from_chat_template() -> None:
+    assert detect_parser_names(SimpleNamespace()) == (None, None)
+    assert detect_parser_names(
+        SimpleNamespace(chat_template=QWEN3_CHAT_TEMPLATE, get_vocab=lambda: {})
+    ) == ("qwen3", "qwen")
+
+
+def test_ernie_reasoning_parser_returns_ernie_think_markers() -> None:
+    from sglang.srt.parser.reasoning_parser import ReasoningParser
+
+    detector = ReasoningParser(model_type="ernie55", stream_reasoning=False).detector
+    assert detector.think_start_token == "<ernie:think>"
+    assert detector.think_end_token == "</ernie:think>"
+
+
+def test_tokenizer_manager_uses_automatically_detected_think_tags(monkeypatch) -> None:
+    tokenizer = FakeQwenTokenizer()
+    tokenizer.chat_template = QWEN3_CHAT_TEMPLATE
+    tokenizer.get_vocab = lambda: {}
+    monkeypatch.setattr(tokenizer_manager, "load_tokenizer", lambda *args: tokenizer)
+
+    config = SimpleNamespace(
+        custom_chat_template_path=None,
+        generation_prompt_kwargs={},
+        manager=SimpleNamespace(mode="thread", num_workers=1),
+    )
+    manager = create_tokenizer_manager(config, "/fake/model")
+    try:
+        assert manager.think_tags == ("<think>", "</think>")
+        assert manager.think_start_ids == tokenizer.encode("<think>")
+        assert manager.think_end_ids == tokenizer.encode("</think>")
+    finally:
+        manager.shutdown()
 
 
 def test_unset_parsers_auto_detect_from_chat_template() -> None:
