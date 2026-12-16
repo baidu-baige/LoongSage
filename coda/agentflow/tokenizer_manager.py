@@ -433,7 +433,13 @@ class BaseTokenizerManager(ABC):
             tokenizer.encode(self.think_tags[1], add_special_tokens=False)
         )
         self.non_assistant_prefix_message, self.non_assistant_prefix = self._get_non_assistant_prefix()
+        self.empty_user_prefix = self._render([_EMPTY_USER])
         self.assistant_prefix = self._render([_EMPTY_USER], add_generation_prompt=True)
+        self.empty_think_assistant_prefix = self._render(
+            [_EMPTY_USER],
+            add_generation_prompt=True,
+            generation_prompt_kwargs_override={"enable_thinking": False},
+        )
         logger.info(
             "probed from chat template: non_assistant_prefix=%r (empty %s message) assistant_prefix=%r",
             tokenizer.decode(self.non_assistant_prefix),
@@ -446,15 +452,19 @@ class BaseTokenizerManager(ABC):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         add_generation_prompt: bool = False,
+        generation_prompt_kwargs_override: Mapping[str, Any] | None = None,
     ) -> list[int]:
         """Render ``messages`` to token ids in the calling thread, with ``generation_prompt_kwargs``."""
+        generation_prompt_kwargs = dict(self.generation_prompt_kwargs)
+        if generation_prompt_kwargs_override is not None:
+            generation_prompt_kwargs.update(generation_prompt_kwargs_override)
         return _ensure_token_list(
             self.tokenizer.apply_chat_template(
                 messages,
                 tools=tools,
                 add_generation_prompt=add_generation_prompt,
                 tokenize=True,
-                **self.generation_prompt_kwargs,
+                **generation_prompt_kwargs,
             )
         )
 
@@ -554,9 +564,7 @@ class BaseTokenizerManager(ABC):
         loss_mask: list[int] = []
         for index, turn in enumerate(turns):
             if turn[0].get("role") == "assistant":
-                turn_ids = self._tokenize_direct_reply(turn[0], input_ids, loss_mask)
-                if turn_ids is None:
-                    turn_ids = self._tokenize_assistant_message(turn[0])
+                turn_ids = self._tokenize_assistant_message(turn[0], input_ids, loss_mask)
                 trained = 1
             else:
                 # A non-assistant turn followed by an assistant message ends with the generation prompt
@@ -593,7 +601,12 @@ class BaseTokenizerManager(ABC):
             )
         return input_ids[len(self.non_assistant_prefix) :]
 
-    def _tokenize_assistant_message(self, message: dict[str, Any]) -> list[int]:
+    def _tokenize_assistant_message(
+        self,
+        message: dict[str, Any],
+        context_ids: list[int],
+        loss_mask: list[int],
+    ) -> list[int]:
         """Tokenize one assistant message as the model generates it after the generation prompt.
 
         Raises:
@@ -602,6 +615,23 @@ class BaseTokenizerManager(ABC):
         """
         input_ids = self._render([_EMPTY_USER, message])
         if input_ids[: len(self.assistant_prefix)] != self.assistant_prefix:
+            suffix = self.assistant_prefix[len(self.empty_user_prefix):]
+            replacement = self.empty_think_assistant_prefix[len(self.empty_user_prefix):]
+            if (
+                suffix
+                and replacement
+                and replacement != suffix
+                and self.empty_think_assistant_prefix[: len(self.empty_user_prefix)]
+                == self.assistant_prefix[: len(self.empty_user_prefix)]
+                and input_ids[: len(self.empty_think_assistant_prefix)]
+                == self.empty_think_assistant_prefix
+                and context_ids[-len(suffix):] == suffix
+                and not any(loss_mask[-len(suffix):])
+            ):
+                context_ids[-len(suffix):] = replacement
+                loss_mask[-len(suffix):] = [0] * len(replacement)
+                return input_ids[len(self.empty_think_assistant_prefix):]
+
             raise ValueError(
                 f"assistant message renders as {self.tokenizer.decode(input_ids)!r}, which does not "
                 f"continue the generation prompt {self.tokenizer.decode(self.assistant_prefix)!r}; "
@@ -609,40 +639,6 @@ class BaseTokenizerManager(ABC):
                 "drop it when thinking is disabled, provide it when thinking is enabled"
             )
         return input_ids[len(self.assistant_prefix) :]
-
-    def _tokenize_direct_reply(
-        self, message: dict[str, Any], context_ids: list[int], context_mask: list[int],
-    ) -> list[int] | None:
-        """Trained tokens of a reply without reasoning, swapping the appended prompt in place.
-
-        Qwen with ``enable_thinking: true`` merges the two newlines of the empty think
-        block into one token, so the prompt prefixes the reply as text but not as tokens.
-        Swaps the prompt appended to the context for the ``enable_thinking: false`` one and
-        returns the remaining tokens, or ``None`` when the message is not that case or the
-        swap is unsafe; the caller then falls back to ``_tokenize_assistant_message``.
-        """
-        if self.generation_prompt_kwargs.get("enable_thinking") is not True or message.get("reasoning_content"):
-            return None
-        reply = self._render([_EMPTY_USER, message])
-        if reply[: len(self.assistant_prefix)] == self.assistant_prefix:
-            return None
-        alternate = _ensure_token_list(self.tokenizer.apply_chat_template(
-            [_EMPTY_USER], tools=None, add_generation_prompt=True, tokenize=True,
-            **dict(self.generation_prompt_kwargs, enable_thinking=False),
-        ))
-        user = self._render([_EMPTY_USER])
-        suffix, replacement = self.assistant_prefix[len(user):], alternate[len(user):]
-        if not (
-            suffix and replacement and replacement != suffix
-            and alternate[: len(user)] == self.assistant_prefix[: len(user)]
-            and reply[: len(alternate)] == alternate
-            and context_ids[-len(suffix):] == suffix
-            and not any(context_mask[-len(suffix):])
-        ):
-            return None
-        context_ids[-len(suffix):] = replacement
-        context_mask[-len(suffix):] = [0] * len(replacement)
-        return reply[len(alternate):]
 
     @abstractmethod
     async def apply_chat_template(

@@ -357,12 +357,15 @@ def test_mixed_direct_and_reasoning_replies_share_one_context(separator, direct_
     assert decode_trainable_tokens(tokenizer, ids, mask) == expected
 
 
-def test_direct_reply_requires_explicit_thinking_to_fall_back():
-    """The swap is opt-in: without ``enable_thinking: true`` the original error remains."""
+def test_direct_reply_falls_back_without_global_thinking_flag():
+    """A direct reply selects the alternate prompt from the message, not a global flag."""
     tokenizer = _merged_newline_qwen("\\n")
     messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
-    with pytest.raises(ValueError, match="does not continue the generation prompt"):
-        _manager(tokenizer).tokenize(messages)
+    ids, mask = _manager(tokenizer).tokenize(messages)
+    reply = _reply(tokenizer, {"role": "assistant", "content": "a"}, **THINKING_OFF)
+    assert ids == tokenizer.apply_chat_template(messages, tokenize=True, **THINKING_OFF)
+    assert decode_trainable_tokens(tokenizer, ids, mask) == ["a" + IM_END + "\\n"]
+    assert mask == [0] * (len(ids) - len(reply)) + [1] * len(reply)
 
 
 def test_fallback_requires_a_distinct_generation_prompt():
@@ -386,11 +389,12 @@ class _UnprefilledReplyQwen(FakeQwenTokenizer):
 
 
 def test_failed_fallback_leaves_the_context_intact():
-    """An unsafe swap returns None without having touched the context's generation prompt."""
-    manager = _manager(_UnprefilledReplyQwen(), THINKING_ON)
+    """An unsafe swap raises without touching the context's generation prompt."""
+    manager = _manager(_UnprefilledReplyQwen())
     input_ids = list(manager.assistant_prefix)
     loss_mask = [0] * len(input_ids)
-    assert manager._tokenize_direct_reply({"role": "assistant", "content": "a"}, input_ids, loss_mask) is None
+    with pytest.raises(ValueError, match="does not continue the generation prompt"):
+        manager._tokenize_assistant_message({"role": "assistant", "content": "a"}, input_ids, loss_mask)
     assert input_ids == manager.assistant_prefix
     assert loss_mask == [0] * len(manager.assistant_prefix)
 
