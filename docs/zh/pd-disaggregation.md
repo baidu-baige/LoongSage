@@ -22,7 +22,7 @@ rollout:
       num_gpus_per_replica: 4
 ```
 
-两组独占不同节点时，直接用 `num_gpus_per_node: 8` 和对应的 `num_nodes` 分配，例如 `prefill.num_nodes: 1`、`decode.num_nodes: 2`。
+两组独占不同节点时，直接用 `num_gpus_per_node: 8` 和对应的 `num_nodes` 分配，例如 `prefill.num_nodes: 1`、`decode.num_nodes: 2`。完整可运行的 2 节点配方见 [qwen4_35b_a3b/swe_h20_2node_pd_disaggregation](../../conf/qwen4_35b_a3b/swe_h20_2node_pd_disaggregation.yaml)：prefill、decode 各占一个 8 卡节点，与训练共用 GPU。
 
 ## 2.关键参数
 
