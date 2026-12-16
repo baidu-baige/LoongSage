@@ -13,7 +13,7 @@
 #
 # 3. Start the Ray cluster on every node, then launch with those paths:
 #      bash examples/start_ray_cluster.sh <head-node-ip>   # on every node first
-#      bash examples/start.sh qwen4_35b_a3b/swe_h20_2node_pd_disaggregation \
+#      bash examples/start.sh qwen4_35b_a3b/swe_pd_disaggregation_h20_2node \
 #        hf_model_path=/root/Qwen4-35B-A3B \
 #        data_source.dataset.prompt_data_path=/root/R2E-Gym-Subset
 #

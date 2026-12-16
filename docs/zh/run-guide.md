@@ -512,7 +512,7 @@ checkpoint_path/
 | | `bcp_h20_1node` | Qwen3-30B-A3B | BCP 检索（任务二）| 单机 8xH20 |
 | | `mopd_h20_1node` | Qwen3-30B-A3B | MOPD 多教师蒸馏（任务三）| 单机 8xH20 |
 | `conf/qwen3.8_27b/` | `dapo_h20_1node` | Qwen3.8-27B | DAPO 数学 | 单机 8xH20 |
-| `conf/qwen4_35b_a3b/` | `swe_h20_2node_pd_disaggregation` | Qwen4-35B-A3B | mini-SWE（R2E-Gym），PD 分离 | 2 节点 xH20 |
+| `conf/qwen4_35b_a3b/` | `swe_pd_disaggregation_h20_2node` | Qwen4-35B-A3B | mini-SWE（R2E-Gym），PD 分离 | 2 节点 xH20 |
 | `conf/qwen3_vl_30b_a3b/` | `geo3k_h20_1node` | Qwen3-VL-30B-A3B-Instruct | GRPO geo3k 单图（任务八） | 单机 8xH20 |
 | | `mmrb_h20_1node` | Qwen3-VL-30B-A3B-Instruct | GRPO MMRB 多图（任务八） | 单机 8xH20 |
 | `conf/qwen3_coder_30b_a3b/` | `mini_swe_h20_4node` | Qwen3-Coder-30B-A3B | mini-SWE（R2E-Gym）| 4 节点 xH20 |
