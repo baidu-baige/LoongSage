@@ -2,7 +2,7 @@
 
 Every LoongSage extension point is **registry- and config-driven**: add a `@register_*` decorator to your implementation and reference it by its registered name from configuration. A decorator only runs when its module is imported, so the framework has to discover your module first.
 
-[coda/custom/](../../coda/custom/) is the single directory for that: every module placed there (sub-packages included) is imported automatically, whether it registers an agent, a reward, a sandbox, an advantage estimator, a policy loss, a KL method, a data filter, or a sliding window strategy.
+LoongSage scans Python files under [coda/custom/](../../coda/custom/) without executing them. Decorate a top-level function or class with the original decorator name and a string literal as its first positional argument.
 
 ```
 coda/custom/
@@ -16,21 +16,22 @@ coda/custom/
 
 You never have to import your own module by hand, and you never have to touch framework code.
 
-## 1. When It Is Loaded
+## 1. On-demand loading
 
-Registries are per-process, so `coda/custom/` is loaded once in every process that resolves names from a registry:
+Each process parses and caches an AST index of `(kind, name) → module` on first discovery. The decorator name without `register_` must match the registry kind. Follow this convention when adding a registry, e.g. `register_reward = Registry("reward").register`. Restart the process after editing extensions.
 
-| Process | Load site | Extension points covered |
-| --- | --- | --- |
-| Driver (training entry point) | `main()` in [trainer.py](../../coda/controller/trainer.py) | agent, reward, sandbox, data filter, sliding window strategy |
-| Train / teacher Ray actors | [TrainWorker](../../coda/backends/train_worker.py) / [TeacherWorker](../../coda/backends/teacher_worker.py) constructors | advantage, policy loss, KL method |
+- `get()` returns an existing registration first. Resolving `get_reward_class("countdown")` selects only the reward provider. The agent and pre-processor with that name load independently.
+- Membership tests, `keys()` and `len()` include discovered names without executing extensions. Use `registered_keys()` for completed registrations.
+- Python still runs parent package initializers and module dependencies. Keep initializers lightweight, separate components into files and import backend dependencies at the point of use.
 
-## 2. Error Handling
+## 2. Errors and dynamic registration
 
-If a module fails to import — a missing third-party dependency, for instance — it is skipped with a single WARNING and the remaining modules still register. When a custom extension does not take effect, grep the log for `Skipped custom module` first; if the registered name never appears at all, the registry's error message lists every name currently available.
+Unknown names raise `KeyError` without importing unrelated modules. Discovery does not validate dependencies. Failed imports preserve the original exception chain. Duplicate declarations in one registry are reported when resolving that name. Files with syntax errors produce a warning and are skipped.
+
+For aliased decorators, computed names or direct `.register()` calls, explicitly import the provider in each process that uses it. Importing `coda.custom` alone no longer triggers registration.
 
 ## 3. Relationship to the Built-in Directories
 
 The reward, agent, sandbox, and algorithms packages each also scan themselves, so an implementation placed in [coda/reward/functions/](../../coda/reward/functions/), [coda/agentflow/agent/](../../coda/agentflow/agent/), [coda/agentflow/sandbox/](../../coda/agentflow/sandbox/), or [coda/algorithms/](../../coda/algorithms/) is discovered as well — that is where the built-in implementations live, and they are worth reading as references.
 
-For your own extensions, prefer `coda/custom/`: one directory covers every extension point and keeps your code out of the framework tree. 
+For your own extensions, prefer `coda/custom/`: one directory covers every extension point and keeps your code out of the framework tree.

@@ -19,7 +19,7 @@ ray status
 
 Notes:
 
-- Nodes default to 8 GPUs; for 4-GPU nodes such as GB200, override with `NUM_GPUS=4`.
+- Nodes default to 8 GPUs; for 4-GPU nodes, override with `NUM_GPUS=4`.
 - For multi-node training, ensure every node can reach the models and datasets at identical
   paths — download them on each node or mount shared storage. The commands below use
   `/root/...`; update the paths consistently when you use different directories.
@@ -344,7 +344,7 @@ Fields covered in this section:
 | Config | Default | Description |
 | --- | --- | --- |
 | `data_source` / `data_sources` | `[${data_source}]` | single-source template / the list actually used |
-| `data_source.dataset.prompt_data_path` | required | prompt data file or directory; `@[start:stop]` slicing supported |
+| `data_source.dataset.prompt_data_path` | required | prompt data file or directory; `@[start:stop]` slicing supported (e.g. `@[-100:]` for the last 100 rows) |
 | `data_source.dataset.input_key` / `label_key` | required | prompt / label column names |
 | `data_source.num_prompts_per_step` | `64` | prompt groups dispatched per data source per step |
 | `data_source.num_trajectories_per_prompt` | `8` | trajectories sampled per prompt group |
@@ -540,16 +540,17 @@ Besides the presets used in the tasks above, `conf/` ships the following ready-t
 | | `bcp_h20_1node` | Qwen3-30B-A3B | BCP retrieval (Task 2) | 1 node x 8 H20 |
 | | `mopd_h20_1node` | Qwen3-30B-A3B | MOPD distillation (Task 3) | 1 node x 8 H20 |
 | `conf/qwen3.8_27b/` | `dapo_h20_1node` | Qwen3.8-27B | DAPO math | 1 node x 8 H20 |
+| `conf/qwen4_35b_a3b/` | `swe_pd_disaggregation_h20_2node` | Qwen4-35B-A3B | mini-SWE (R2E-Gym), PD disaggregation | 2 nodes × H20 |
 | `conf/qwen3_vl_30b_a3b/` | `geo3k_h20_1node` | Qwen3-VL-30B-A3B-Instruct | GRPO geo3k, single image (Task 8) | 1 node x 8 H20 |
 | | `mmrb_h20_1node` | Qwen3-VL-30B-A3B-Instruct | GRPO MMRB, multi-image (Task 8) | 1 node x 8 H20 |
 | `conf/qwen3_coder_30b_a3b/` | `mini_swe_h20_4node` | Qwen3-Coder-30B-A3B | mini-SWE (R2E-Gym) | 4 nodes × H20 |
 | | `opencode_h20_4node` | Qwen3-Coder-30B-A3B | OpenCode (R2E-Gym) (Task 5) | 4 nodes × H20 |
 | | `codex_h20_4node` | Qwen3-Coder-30B-A3B | Codex (R2E-Gym) (Task 6) | 4 nodes × H20 |
 | | `claude_code_h20_2node` | Qwen3-Coder-30B-A3B | Claude Code (R2E-Gym) (Task 7) | 2 nodes × H20 |
-| `conf/dsv4_flash_bf16/` | `swe_h20_8node` / `swe_gb200_8node` | DeepSeek-V4-Flash-BF16 | SWE (Task 4) | 8×H20 / 8×GB200 |
-| | `dapo_h20_6node` / `dapo_gb200_8node` | DeepSeek-V4-Flash-BF16 | DAPO math | 6×H20 / 8×GB200 |
-| `conf/dsv41_flash_bf16/` | `dapo_b200_5node` | DeepSeek-V4.1-Flash-BF16 | DAPO math | 5 nodes × B200 |
-| | `swe_b200_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE (R2E-Gym) | 6 nodes × B200 |
+| `conf/dsv4_flash_bf16/` | `swe_h20_8node` | DeepSeek-V4-Flash-BF16 | SWE (Task 4) | 8×H20 |
+| | `dapo_h20_6node` | DeepSeek-V4-Flash-BF16 | DAPO math | 6×H20 |
+| `conf/dsv41_flash_bf16/` | `dapo_sm100_5node` | DeepSeek-V4.1-Flash-BF16 | DAPO math | 5 nodes × NVIDIA SM100 GPUs |
+| | `swe_sm100_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE (R2E-Gym) | 6 nodes × NVIDIA SM100 GPUs |
 | | `swe_h20_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE (R2E-Gym) | 6 nodes × H20 |
 | `conf/dsv41_flash/` | `dapo_h20_6node` | DeepSeek-V4.1-Flash (original weights, QAT) | DAPO math | 6 nodes × H20 |
 | | `swe_h20_6node` | DeepSeek-V4.1-Flash (original weights, QAT) | mini-SWE (R2E-Gym) | 6 nodes × H20 |

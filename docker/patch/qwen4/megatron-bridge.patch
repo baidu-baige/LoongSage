@@ -1,0 +1,187 @@
+diff --git a/src/megatron/bridge/models/hf_pretrained/safe_config_loader.py b/src/megatron/bridge/models/hf_pretrained/safe_config_loader.py
+index 94403a4b6..4a093cca5 100644
+--- a/src/megatron/bridge/models/hf_pretrained/safe_config_loader.py
++++ b/src/megatron/bridge/models/hf_pretrained/safe_config_loader.py
+@@ -20,7 +20,9 @@ in multi-threaded environments, preventing race conditions that can occur when
+ multiple threads try to download and cache the same model simultaneously.
+ """
+ 
++import copy
+ import hashlib
++import json
+ import os
+ import time
+ from pathlib import Path
+@@ -34,6 +36,57 @@ from transformers.configuration_utils import PretrainedConfig
+ import megatron.bridge.models.conversion.transformers_compat  # noqa: F401  # patches removed HF utils
+ 
+ 
++# Qwen4 release checkpoints (e.g. Qwen4-35B-A3B) declare ``qwen4_moe`` /
++# ``qwen4`` model types, while the Transformers releases bundled with this
++# bridge only register the ``qwen4_exp`` names. The model structure is the
++# same, so rewrite the type and architecture names onto the aliases that the
++# installed config class and the Qwen4-Exp bridge already handle.
++_QWEN4_MODEL_TYPES = ("qwen4_moe", "qwen4")
++_QWEN4_ARCHITECTURE_ALIASES = {
++    "Qwen4MoeForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
++    "Qwen4ForConditionalGeneration": "Qwen4ExpForConditionalGeneration",
++}
++
++
++def _normalize_qwen4_config_dict(config_dict: dict) -> dict | None:
++    """Return a Qwen4-Exp-shaped copy of ``config_dict``, or None if not Qwen4."""
++    model_type = config_dict.get("model_type")
++    if model_type not in _QWEN4_MODEL_TYPES:
++        return None
++    normalized = copy.deepcopy(config_dict)
++    normalized["model_type"] = "qwen4_exp"
++    normalized["architectures"] = [
++        _QWEN4_ARCHITECTURE_ALIASES.get(arch, arch) for arch in normalized.get("architectures") or []
++    ]
++    text_config = normalized.get("text_config")
++    if isinstance(text_config, dict):
++        text_config["model_type"] = "qwen4_exp_text"
++        # Same marker as SGLang's Qwen4 config: release checkpoints run full attention on
++        # FP4 round-tripped K/V, which the bridge mirrors (qsa_kv_fp4_quant).
++        text_config["source_model_type"] = model_type
++    if isinstance(normalized.get("vision_config"), dict):
++        normalized["vision_config"]["model_type"] = "qwen4_exp_vision"
++    return normalized
++
++
++def _try_load_qwen4_config(path: Union[str, Path]) -> PretrainedConfig | None:
++    """Load a local Qwen4 release checkpoint config through the Qwen4-Exp class."""
++    config_file = Path(path) / "config.json"
++    if not config_file.is_file():
++        return None
++    try:
++        from transformers.models.qwen4_exp import Qwen4ExpConfig
++    except ImportError:
++        return None
++    with open(config_file, encoding="utf-8") as f:
++        normalized = _normalize_qwen4_config_dict(json.load(f))
++    if normalized is None:
++        return None
++    config = Qwen4ExpConfig.from_dict(normalized)
++    config._name_or_path = str(path)
++    return config
++
++
+ def safe_load_config_with_retry(
+     path: Union[str, Path], trust_remote_code: bool = False, max_retries: int = 3, base_delay: float = 1.0, **kwargs
+ ) -> PretrainedConfig:
+@@ -101,6 +154,9 @@ def safe_load_config_with_retry(
+             lock_file.parent.mkdir(parents=True, exist_ok=True)
+ 
+             with filelock.FileLock(str(lock_file) + ".lock", timeout=60):
++                qwen4_config = _try_load_qwen4_config(path)
++                if qwen4_config is not None:
++                    return qwen4_config
+                 return AutoConfig.from_pretrained(path, trust_remote_code=trust_remote_code, **kwargs)
+ 
+         except Exception as e:
+diff --git a/src/megatron/bridge/models/qwen/modeling_qwen4_exp/model_config.py b/src/megatron/bridge/models/qwen/modeling_qwen4_exp/model_config.py
+index 2e8be63ec..196f17455 100644
+--- a/src/megatron/bridge/models/qwen/modeling_qwen4_exp/model_config.py
++++ b/src/megatron/bridge/models/qwen/modeling_qwen4_exp/model_config.py
+@@ -39,6 +39,9 @@ class Qwen4ExpTransformerConfig(TransformerConfig):
+     qsa_indexer_budget: int | None = None
+     qsa_indexer_compress_ratio: int | None = None
+     qsa_force_sparse: bool = False
++    # FP4 round-trip K/V of the softmax-attention layers (straight-through), as SGLang does
++    # for the Qwen4 release model types.
++    qsa_kv_fp4_quant: bool = False
+     ple_layer_ids: list[int] | None = None
+     ple_embed_dim: int | None = None
+     ple_conv_kernel_size: int = 4
+diff --git a/src/megatron/bridge/models/qwen/modeling_qwen4_exp/qsa.py b/src/megatron/bridge/models/qwen/modeling_qwen4_exp/qsa.py
+index 3cf8b0c62..9aeb27f9e 100644
+--- a/src/megatron/bridge/models/qwen/modeling_qwen4_exp/qsa.py
++++ b/src/megatron/bridge/models/qwen/modeling_qwen4_exp/qsa.py
+@@ -445,6 +445,43 @@ def _compiled_flex_attention() -> Callable[..., Tensor]:
+     return torch.compile(flex_attention, dynamic=True)
+ 
+ 
++_FP4_MAX = 6.0
++_FP8_E4M3_MAX = 448.0
++_KV_FP4_BLOCK = 16
++
++
++class _FakeQuantCompressedKV(torch.autograd.Function):
++    """FP4 (E2M1) round-trip with one E4M3 scale per 16 elements of the last dim.
++
++    Matches SGLang's ``fake_quant_compressed_kv`` / fused ``rope_tail_fake_quant_fp4(
++    compressed_kv=True)``: scale = amax / 6 rounded to E4M3 (ties to even) and clamped to
++    ``[2**-9, 448]``, values rounded to the E2M1 grid with ties to even, result in the input
++    dtype. The gradient is passed straight through; a custom Function rather than
++    ``x + (q - x).detach()`` so the forward value is the quantized one bit for bit.
++    """
++
++    @staticmethod
++    def forward(ctx, x: Tensor) -> Tensor:  # noqa: D102
++        blocks = x.float().unflatten(-1, (-1, _KV_FP4_BLOCK))
++        amax = blocks.abs().amax(dim=-1, keepdim=True)
++        scale = (amax * (1.0 / _FP4_MAX)).clamp(min=2.0**-9, max=_FP8_E4M3_MAX)
++        scale = scale.to(torch.float8_e4m3fn).float()
++        scaled = (blocks / scale).clamp(-_FP4_MAX, _FP4_MAX)
++        magnitude = scaled.abs()
++        step = torch.where(magnitude < 2.0, 0.5, torch.where(magnitude < 4.0, 1.0, 2.0))
++        deq = torch.round(magnitude / step) * step * torch.sign(scaled) * scale
++        return deq.flatten(-2).to(x.dtype)
++
++    @staticmethod
++    def backward(ctx, grad_output: Tensor) -> Tensor:  # noqa: D102
++        return grad_output
++
++
++def fake_quant_compressed_kv(x: Tensor) -> Tensor:
++    """Straight-through FP4 round-trip of attention keys / values (``[..., head_dim]``)."""
++    return _FakeQuantCompressedKV.apply(x)
++
++
+ class QSACoreAttention(torch.nn.Module):
+     """Core attention of QSA: dense causal attention when the selection is complete, otherwise
+     block-sparse FlexAttention over the selected tokens.
+@@ -487,6 +524,9 @@ class QSACoreAttention(torch.nn.Module):
+         )
+         self._selection: QSASelection | _DenseQSASelection | None = None
+         self.sparse_backend = os.environ.get("MCORE_QSA_SPARSE_BACKEND", "flex")
++        self.kv_fp4_quant = bool(getattr(config, "qsa_kv_fp4_quant", False))
++        if self.kv_fp4_quant and config.kv_channels % _KV_FP4_BLOCK:
++            raise ValueError(f"FP4 K/V round-trip requires kv_channels divisible by {_KV_FP4_BLOCK}.")
+ 
+     def set_selection(self, selection: QSASelection | _DenseQSASelection | None) -> None:
+         """Register the block selection consumed by the next forward call."""
+@@ -580,6 +620,10 @@ class QSACoreAttention(torch.nn.Module):
+             )
+         if isinstance(selection, _DenseQSASelection) and self.config.qsa_force_sparse:
+             raise RuntimeError("Shape-only QSA selection cannot be used with forced sparse attention.")
++        if self.kv_fp4_quant:
++            # After qk-norm and RoPE, before both the dense and the sparse path, like SGLang.
++            key = fake_quant_compressed_kv(key)
++            value = fake_quant_compressed_kv(value)
+         if isinstance(selection, _DenseQSASelection) or (selection.all_selected and not self.config.qsa_force_sparse):
+             return self.dense_core_attention(
+                 query,
+diff --git a/src/megatron/bridge/models/qwen/qwen4_exp_bridge.py b/src/megatron/bridge/models/qwen/qwen4_exp_bridge.py
+index 39dc5982b..715e1f76f 100644
+--- a/src/megatron/bridge/models/qwen/qwen4_exp_bridge.py
++++ b/src/megatron/bridge/models/qwen/qwen4_exp_bridge.py
+@@ -71,6 +71,7 @@ _LAYER_TYPE_TO_LINEAR = {
+     "qwen_sparse_attention": 0,
+     "indexed_attention": 0,
+ }
++_QWEN4_RELEASE_MODEL_TYPES = ("qwen4_moe", "qwen4")
+ _PLE_SHARD_RE = re.compile(r"\.ple\.ple_embedding\.ngram_embedding\.shard_(\d+)\.weight$")
+ 
+ 
+@@ -482,6 +483,9 @@ class Qwen4ExpBridge(MegatronModelBridge):
+             provider.qsa_indexer_head_dim = text_config.indexer_head_dim
+             provider.qsa_indexer_budget = text_config.indexer_budget
+             provider.qsa_indexer_compress_ratio = text_config.indexer_compress_ratio
++            # SGLang serves the Qwen4 release model types with FP4 round-tripped K/V in the
++            # softmax-attention layers; train on the same values.
++            provider.qsa_kv_fp4_quant = getattr(text_config, "source_model_type", None) in _QWEN4_RELEASE_MODEL_TYPES
+ 
+         # --- Per-layer n-gram embedding ---
+         ple_layer_ids = list(getattr(text_config, "ple_layer_ids", None) or [])

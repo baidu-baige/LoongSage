@@ -5,9 +5,9 @@
 | 讲次 | 主题 | 页数 | 文件 |
 | --- | --- | --- | --- |
 | 01 | Transformer Basics | 9 | [01-Transformer Basics.pdf](01-Transformer Basics.pdf) |
-| 07 | Compute & Kernels & Parallelism | 26 | [07-Compute & Kernels & Parallelism.pdf](07-Compute & Kernels & Parallelism.pdf) |
+| 07 | Compute & Kernels & Parallelism | 25 | [07-Compute & Kernels & Parallelism.pdf](07-Compute & Kernels & Parallelism.pdf) |
 | 08 | Data Scaling: Effective Tokens | 31 | [08-Data Scaling effective tokens.pdf](08-Data Scaling effective tokens.pdf) |
-| 09 | From In-Context Learning to SFT | 61 | [09-From In-Context Learning to SFT.pdf](09-From In-Context Learning to SFT.pdf) |
+| 09 | From In-Context Learning to SFT | 64 | [09-From In-Context Learning to SFT.pdf](09-From In-Context Learning to SFT.pdf) |
 | 10 | Reinforcement Learning with Verifiable Rewards | 50 | [10-Reinforcement Learning with Verifiable Rewards.pdf](10-Reinforcement Learning with Verifiable Rewards.pdf) |
 
 说明：

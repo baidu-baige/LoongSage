@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from coda.agentflow.sandbox.base import SandboxClient
+from coda.agentflow.sandbox.base import ExecutionCancelled, SandboxClient, SandboxError
 from coda.utils.registry import Registry
 
 SANDBOX_REGISTRY = Registry("sandbox")
@@ -29,7 +29,9 @@ def create_sandbox_client(
 
 
 __all__ = [
+    "ExecutionCancelled",
     "SandboxClient",
+    "SandboxError",
     "SANDBOX_REGISTRY",
     "create_sandbox_client",
     "get_sandbox_class",

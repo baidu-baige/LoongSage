@@ -281,7 +281,7 @@ class _ShapeAgnosticLaunchCache(dict):
 def _patch_fa4_causal_unbounded_window():
     """Stop FA4 from resolving Transformer Engine's causal window to an empty local window.
 
-    Symptom (B200, Qwen3.8-27B, head_dim 256, flash-attn-4 >= 4.0.0b30): the first
+    Symptom (NVIDIA SM100 GPUs, Qwen3.8-27B, head_dim 256, flash-attn-4 >= 4.0.0b30): the first
     training backward asserts "SM100 backward with head_dim=256 does not support
     local attention". The forward before it already returns all zeros.
 

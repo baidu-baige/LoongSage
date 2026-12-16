@@ -16,7 +16,7 @@ ray status
 
 几点说明：
 
-- 脚本默认按 8 卡节点启动，GB200 等 4 卡节点用 `NUM_GPUS=4` 覆盖。
+- 脚本默认按 8 卡节点启动，4 卡节点用 `NUM_GPUS=4` 覆盖。
 - 多机训练时，请确保每个节点能以相同路径访问模型和数据集，可在各节点分别下载，或统一挂载共享存储。下文以 `/root/...` 为例，修改目录时请同步更新相关命令。
 - 单机训练（`colocate` 单节点预设）不需要 Ray 集群，可直接执行下面的任务。
 
@@ -337,7 +337,7 @@ tail -f log/trainer_*.log
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `data_source` / `data_sources` | `[${data_source}]` | 单个数据源模板 / 实际使用的数据源列表 |
-| `data_source.dataset.prompt_data_path` | 必填 | prompt 数据文件或目录，支持 `@[start:stop]` 切片 |
+| `data_source.dataset.prompt_data_path` | 必填 | prompt 数据文件或目录，支持 `@[start:stop]` 切片（如 `@[-100:]` 读取最后 100 行） |
 | `data_source.dataset.input_key` / `label_key` | 必填 | 数据集的 prompt / 标签列名 |
 | `data_source.num_prompts_per_step` | `64` | 每 step 每个数据源派发的 prompt 组数 |
 | `data_source.num_trajectories_per_prompt` | `8` | 每个 prompt 组采样的轨迹条数 |
@@ -512,16 +512,17 @@ checkpoint_path/
 | | `bcp_h20_1node` | Qwen3-30B-A3B | BCP 检索（任务二）| 单机 8xH20 |
 | | `mopd_h20_1node` | Qwen3-30B-A3B | MOPD 多教师蒸馏（任务三）| 单机 8xH20 |
 | `conf/qwen3.8_27b/` | `dapo_h20_1node` | Qwen3.8-27B | DAPO 数学 | 单机 8xH20 |
+| `conf/qwen4_35b_a3b/` | `swe_pd_disaggregation_h20_2node` | Qwen4-35B-A3B | mini-SWE（R2E-Gym），PD 分离 | 2 节点 xH20 |
 | `conf/qwen3_vl_30b_a3b/` | `geo3k_h20_1node` | Qwen3-VL-30B-A3B-Instruct | GRPO geo3k 单图（任务八） | 单机 8xH20 |
 | | `mmrb_h20_1node` | Qwen3-VL-30B-A3B-Instruct | GRPO MMRB 多图（任务八） | 单机 8xH20 |
 | `conf/qwen3_coder_30b_a3b/` | `mini_swe_h20_4node` | Qwen3-Coder-30B-A3B | mini-SWE（R2E-Gym）| 4 节点 xH20 |
 | | `opencode_h20_4node` | Qwen3-Coder-30B-A3B | OpenCode（R2E-Gym）（任务五）| 4 节点 xH20 |
 | | `codex_h20_4node` | Qwen3-Coder-30B-A3B | Codex（R2E-Gym）（任务六）| 4 节点 xH20 |
 | | `claude_code_h20_2node` | Qwen3-Coder-30B-A3B | Claude Code（R2E-Gym）（任务七）| 2 节点 xH20 |
-| `conf/dsv4_flash_bf16/` | `swe_h20_8node` / `swe_gb200_8node` | DeepSeek-V4-Flash-BF16 | SWE（任务四）| 8xH20 / 8xGB200 |
-| | `dapo_h20_6node` / `dapo_gb200_8node` | DeepSeek-V4-Flash-BF16 | DAPO 数学 | 6xH20 / 8xGB200 |
-| `conf/dsv41_flash_bf16/` | `dapo_b200_5node` | DeepSeek-V4.1-Flash-BF16 | DAPO 数学 | 5 节点 xB200 |
-| | `swe_b200_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE（R2E-Gym）| 6 节点 xB200 |
+| `conf/dsv4_flash_bf16/` | `swe_h20_8node` | DeepSeek-V4-Flash-BF16 | SWE（任务四）| 8xH20 |
+| | `dapo_h20_6node` | DeepSeek-V4-Flash-BF16 | DAPO 数学 | 6xH20 |
+| `conf/dsv41_flash_bf16/` | `dapo_sm100_5node` | DeepSeek-V4.1-Flash-BF16 | DAPO 数学 | 5 节点 × NVIDIA SM100 GPUs |
+| | `swe_sm100_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE（R2E-Gym）| 6 节点 × NVIDIA SM100 GPUs |
 | | `swe_h20_6node` | DeepSeek-V4.1-Flash-BF16 | mini-SWE（R2E-Gym）| 6 节点 xH20 |
 | `conf/dsv41_flash/` | `dapo_h20_6node` | DeepSeek-V4.1-Flash（原始权重，QAT） | DAPO 数学 | 6 节点 xH20 |
 | | `swe_h20_6node` | DeepSeek-V4.1-Flash（原始权重，QAT） | mini-SWE（R2E-Gym）| 6 节点 xH20 |

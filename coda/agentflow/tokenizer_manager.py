@@ -567,7 +567,7 @@ class BaseTokenizerManager(ABC):
             return [], []
         # Imported here, not at module level: importing sglang registers its own
         # DeepseekV41Config with transformers' AutoConfig, replacing Megatron-Bridge's,
-        # in every process that imports this module (train workers via coda.custom).
+        # in every process that imports this module.
         from sglang.srt.entrypoints.openai.serving_chat import (  # noqa: PLC0415
             normalize_assistant_tool_call_arguments,
         )

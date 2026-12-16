@@ -125,6 +125,25 @@ class TestGsm8kPreProcess(unittest.TestCase):
         self.assertEqual(data["prompt"][1]["content"], "A1")
         self.assertIn(self.HINT, data["prompt"][2]["content"])
 
+    def test_list_content_gets_one_text_part(self):
+        part = {"type": "text", "text": "What is 2 + 2?"}
+        reply = [{"type": "text", "text": "4"}]
+        data = gsm8k_pre_process(
+            {"prompt": [
+                {"role": "user", "content": [part]},
+                {"role": "assistant", "content": reply},
+            ]},
+            "prompt",
+        )
+        self.assertEqual(
+            data["prompt"][0]["content"],
+            [part, {
+                "type": "text",
+                "text": "\nProvide the final answer in the format:\n#### <your_answer>",
+            }],
+        )
+        self.assertEqual(data["prompt"][1]["content"], [{"type": "text", "text": "4"}])
+
     def test_missing_prompt_key_is_noop(self):
         data = gsm8k_pre_process({"other": "x"}, "question")
         self.assertEqual(data, {"other": "x"})
@@ -342,6 +361,17 @@ class TestReadFile(unittest.TestCase):
         _write_jsonl(path, records)
         self.assertEqual(list(read_file(f"{path}@[4:]")), records[4:])
 
+    def test_read_end_relative_slices(self):
+        path = self._path("data.jsonl")
+        records = [{"id": i} for i in range(6)]
+        _write_jsonl(path, records)
+        for start, stop in [(None, -1), (-1, None), (-3, -1), (1, -2),
+                            (-4, 4), (-20, 2), (3, -20), (-2, -4)]:
+            with self.subTest(start=start, stop=stop):
+                left = "" if start is None else start
+                right = "" if stop is None else stop
+                self.assertEqual(list(read_file(f"{path}@[{left}:{right}]")), records[start:stop])
+
     def test_skips_empty_lines(self):
         path = self._path("empty_lines.jsonl")
         with open(path, "w") as f:
@@ -393,6 +423,15 @@ class TestReadFile(unittest.TestCase):
         self.assertEqual(
             list(read_file(f"{self._path('data')}@[2:4]")),
             [{"id": 2}, {"id": 3}],
+        )
+
+    def test_directory_end_relative_slice_applies_across_shards(self):
+        os.mkdir(self._path("data"))
+        _write_jsonl(self._path("data/a.jsonl"), [{"id": i} for i in range(3)])
+        _write_jsonl(self._path("data/b.jsonl"), [{"id": i} for i in range(3, 6)])
+        self.assertEqual(
+            list(read_file(f"{self._path('data')}@[-4:-1]")),
+            [{"id": 2}, {"id": 3}, {"id": 4}],
         )
 
     def test_directory_ignores_non_dataset_files_and_hidden_dirs(self):

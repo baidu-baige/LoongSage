@@ -29,6 +29,7 @@ from coda.transfer_mesh import ChannelMeta
 from coda.utils.checkpoint_utils import get_tracker_file, resolve_dist_ckpt_dir, should_save
 from coda.utils.tracking import configure_tracking, time_marker, TimeMarkerAcc, track
 from coda.utils import logging_utils
+from coda.utils import replica_utils
 from coda.utils.multimodal_config import validate_multimodal_config
 
 logger = logging.getLogger(__name__)
@@ -240,10 +241,7 @@ class Trainer:
         """
         # this world_size is for gloo ring; it spans the trainer and rollout processes
         train_world_size = self.config.trainer.num_gpus_per_node * self.config.trainer.num_nodes
-        rollout_world_size = sum(
-            replica.num_nodes * self.config.rollout.num_gpus_per_node
-            for _, replica in self.config.rollout.sglang_replicas.items()
-        )
+        rollout_world_size = replica_utils.rollout_num_gpus(self.config.rollout)
         world_size = train_world_size + rollout_world_size
         logger.info("[channel_meta] train_world_size=%d rollout_world_size=%d world_size=%d",
                     train_world_size, rollout_world_size, world_size)
@@ -285,8 +283,7 @@ class Trainer:
         train_update_ref = self.train_manager.async_update_weights(meta)
         rollout_update_ref = self.rollout_manager.async_update_weights(meta, weight_version=weight_version)
 
-        all_refs = train_update_ref + rollout_update_ref
-        ray.get(all_refs)
+        ray.get(train_update_ref + rollout_update_ref)
 
 
     async def train_loop(self) -> None:
@@ -683,17 +680,12 @@ def _extend_sigterm_grace(seconds: float) -> None:
 @hydra.main(config_path="../../conf", config_name=None, version_base=None)
 def main(config: Optional[DictConfig] = None) -> None:
     """main entry point."""
-    assert len(config) > 0, "config is none, spicify the config file with --config-name=xxx"
+    assert len(config) > 0, "config is none, specify the config file with --config-name=xxx"
     OmegaConf.set_struct(config, False)
     OmegaConf.resolve(config)
     normalize_data_sources(config)
     logging_utils.configure_logger(level=config.log_level)
     validate_multimodal_config(config)
-
-    # Load user extensions from coda/custom/ so their @register_* decorators run
-    # before any registry lookup. Imported here rather than at module scope so a
-    # custom module is free to import any coda module.
-    import coda.custom  # noqa: F401,PLC0415
 
     # Hydra is done parsing; keep a credential passed as an override out of anything
     # that copies sys.argv (wandb records it in the run's config and metadata).

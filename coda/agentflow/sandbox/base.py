@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 logger = logging.getLogger(__name__)
 
@@ -19,11 +20,54 @@ RUN_ID = uuid.uuid4().hex[:12]
 RUN_LABEL = f"{RUN_LABEL_KEY}={RUN_ID}"
 
 
-def decode_output(data: bytes | str | None) -> str:
-    """Return `data` as text; `TimeoutExpired` carries bytes (or None) even with `text=True`."""
-    if isinstance(data, bytes):
-        return data.decode(errors="replace")
-    return data or ""
+class SandboxError(RuntimeError):
+    """The sandbox backend could not create or start an instance."""
+
+
+class ExecutionCancelled(RuntimeError):
+    """A sandbox command was stopped because its agent attempt was cancelled."""
+
+
+class CommandResult(NamedTuple):
+    stdout: str
+    stderr: str
+    returncode: int
+    timed_out: bool
+
+
+def run_interruptible(
+    cmd: list[str], *, timeout: float, cancel_event: threading.Event | None = None
+) -> CommandResult:
+    """Run `cmd`, killing it as soon as `cancel_event` fires.
+
+    `subprocess.run` can only be stopped by its own timeout, which leaves a cancelled
+    agent thread blocked for up to `timeout` seconds. A watcher thread kills the child
+    as soon as the attempt is cancelled; that case raises `ExecutionCancelled`, while
+    `timed_out` reports the regular timeout.
+    """
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace"
+    )
+    if cancel_event is not None:
+        threading.Thread(target=_kill_when_set, args=(proc, cancel_event), daemon=True).start()
+    timed_out = False
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        timed_out = True
+    if cancel_event is not None and cancel_event.is_set():
+        raise ExecutionCancelled(f"command cancelled: {cmd}")
+    return CommandResult(stdout or "", stderr or "", proc.returncode, timed_out)
+
+
+def _kill_when_set(proc: subprocess.Popen, cancel_event: threading.Event) -> None:
+    """Kill `proc` once `cancel_event` fires; exit when the process finishes first."""
+    while proc.poll() is None:
+        if cancel_event.wait(0.2):
+            proc.kill()
+            return
 
 
 class SandboxClient(ABC):
@@ -58,6 +102,17 @@ class SandboxClient(ABC):
         """Stop keeping new sandboxes; called before `delete_all` when the process exits."""
         self.closed = True
 
+    @property
+    def sweep_key(self) -> tuple[Any, ...]:
+        """Identify the sandboxes `delete_all()` removes.
+
+        Clients with the same key sweep the same set, so exit-time cleanup runs one
+        `delete_all` per key instead of one per client. Backends that label their
+        sandboxes return a key built from the label; by default each client is
+        treated as sweeping its own set.
+        """
+        return (id(self),)
+
     def _check_open(self, sandbox_id: str) -> None:
         """Delete a just-created sandbox if the client was closed meanwhile.
 
@@ -71,7 +126,7 @@ class SandboxClient(ABC):
 def close_and_delete_all(clients: Iterable[SandboxClient], timeout_seconds: float) -> None:
     """Close `clients` and delete every sandbox this process created through them.
 
-    All clients are closed before the first delete. Each `delete_all` runs in a
+    All clients are closed before the first delete. Each distinct sweep runs in a
     daemon thread, so a slow backend cannot keep the process alive past the deadline.
     """
     clients = list(clients)
@@ -80,6 +135,11 @@ def close_and_delete_all(clients: Iterable[SandboxClient], timeout_seconds: floa
     logger.info("[shutdown] deleting the sandboxes of %d client(s) labelled %s", len(clients), RUN_LABEL)
     for client in clients:
         client.close()
+    # Data sources share one run label, so their clients would each run the same
+    # sweep against the backend. Keep one client per sweep key; all are closed above.
+    sweeps: dict[tuple[Any, ...], SandboxClient] = {}
+    for client in clients:
+        sweeps.setdefault(client.sweep_key, client)
 
     def delete_all(client: SandboxClient) -> None:
         try:
@@ -87,7 +147,7 @@ def close_and_delete_all(clients: Iterable[SandboxClient], timeout_seconds: floa
         except Exception as exc:
             logger.warning("[shutdown] %s failed to delete its sandboxes: %s", type(client).__name__, exc)
 
-    threads = [threading.Thread(target=delete_all, args=(client,), daemon=True) for client in clients]
+    threads = [threading.Thread(target=delete_all, args=(client,), daemon=True) for client in sweeps.values()]
     for thread in threads:
         thread.start()
     deadline = time.monotonic() + timeout_seconds

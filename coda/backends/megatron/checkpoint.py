@@ -76,7 +76,7 @@ def save_checkpoint(model, optimizer, scheduler, ckpt_path, async_save=False,
             f"optimizer_sharding_type={optimizer_sharding_type}, "
             f"generate state dict time {state_dict_time - start_time:.2f} sec,"
             f"generate request time {save_ckpt_time - state_dict_time:.2f} sec,"
-            f"schedule reqeust time {time.time() - save_ckpt_time:.2f} sec,"
+            f"schedule request time {time.time() - save_ckpt_time:.2f} sec,"
             f"total time {time.time() - start_time:.2f} sec")
 
 

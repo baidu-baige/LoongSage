@@ -205,30 +205,32 @@ class RolloutDataSource(DataSource):
     def _fetch_prompts(self, num: int) -> list:
         """Fetch *num* prompts from the dataset, wrapping epochs as needed."""
         dataset_size = len(self.dataset)
+        if num and not dataset_size:
+            raise ValueError(f"ds{self.ds_index}: dataset is empty, cannot fetch {num} prompts")
         available = dataset_size - self.prompt_offset
 
         if num <= available:
             prompts = self.dataset.prompts[self.prompt_offset : self.prompt_offset + num]
             self.prompt_offset += num
             self._assign_prompt_and_trajectory_id_prefix(prompts)
-        else:
-            # Consume the tail of the current epoch (still old epoch_id). Deep-copy immediately so that head items
-            # from the next epoch cannot overwrite the epoch prefix on shared dataset objects.
-            tail = [copy.deepcopy(s) for s in self.dataset.prompts[self.prompt_offset :]]
-            self._assign_prompt_and_trajectory_id_prefix(tail)
+            return prompts
 
-            # Start a new epoch.
-            remaining = num - len(tail)
+        # Every chunk is a copy: within one request a later chunk can hold the same dataset rows under a
+        # later epoch prefix, and stamping it must not overwrite the earlier id.
+        prompts = [copy.deepcopy(s) for s in self.dataset.prompts[self.prompt_offset :]]
+        self._assign_prompt_and_trajectory_id_prefix(prompts)
+
+        while len(prompts) < num:
             self.epoch_id += 1
             self.prompt_index = 0
             if self.dataset_config.shuffle:
                 self.dataset.shuffle(self.epoch_id)
 
-            head = list(self.dataset.prompts[:remaining])
-            self.prompt_offset = remaining
+            remaining = num - len(prompts)
+            head = [copy.deepcopy(s) for s in self.dataset.prompts[:remaining]]
+            self.prompt_offset = len(head)
             self._assign_prompt_and_trajectory_id_prefix(head)
-
-            prompts = tail + head
+            prompts.extend(head)
 
         return prompts
 

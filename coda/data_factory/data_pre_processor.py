@@ -68,7 +68,11 @@ def gsm8k_pre_process(data: dict, prompt_key: str) -> dict:
     elif prompt is not None:
         for msg in prompt:
             if msg.get("role") == "user":
-                msg["content"] += GSM8K_FORMAT_INSTRUCTION
+                content = msg["content"]
+                if isinstance(content, list):
+                    content.append({"type": "text", "text": GSM8K_FORMAT_INSTRUCTION})
+                else:
+                    msg["content"] += GSM8K_FORMAT_INSTRUCTION
 
     return data
 

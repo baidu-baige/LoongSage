@@ -203,7 +203,9 @@ def _routing_replay_layer_map(model_config, model_chunk: torch.nn.Module):
     ERNIE 5.5) splits each logical layer into an attention and an MLP physical layer (``E`` MoE or
     ``-`` dense, e.g. ERNIE's first ``first_k_dense_replace`` layers), so ``num_layers``
     (physical) overcounts; map each MoE physical layer id to its logical decoder layer index (its
-    rank among the MLP symbols of ``hybrid_layer_pattern``).
+    rank among the MLP symbols of ``hybrid_layer_pattern``). A decoder-block pattern without MLP
+    symbols (Qwen4-Exp's ``G*G*...``) keeps one full block per layer, so its physical ids are
+    already the logical decoder layer ids.
 
     Returns ``(num_layer_dim, None)`` for GPTModel, else ``(num_decoder_layers, {physical_id: logical})``.
     """
@@ -221,6 +223,12 @@ def _routing_replay_layer_map(model_config, model_chunk: torch.nn.Module):
 
     # Pattern is global (one symbol per physical decoder layer); drop PP pipes and MTP depths.
     pattern = pattern.replace(Symbols.PIPE, "").partition(Symbols.MTP_SEPARATOR)[0]
+    if Symbols.MOE not in pattern and Symbols.MLP not in pattern:
+        # Qwen-style hybrid patterns (Qwen4-Exp's "G*G*...", Mamba's "M*M*...") name one
+        # attention variant per full decoder block; the MLP lives inside the block rather
+        # than as its own physical layer. Every physical layer is therefore one logical
+        # decoder layer, so index by physical id like a GPTModel.
+        return len(pattern), None
     physical_to_logical: dict[int, int] = {}
     logical = 0
     for physical_id, symbol in enumerate(pattern):

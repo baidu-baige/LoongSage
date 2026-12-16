@@ -123,7 +123,7 @@ class TimeMarkerAcc:
             # "wait" is internal (drives perf/wait_ratio), not a timing/* metric.
             if name == "wait":
                 continue
-            track({f"timing/{name}": f"{elapsed:.4f}"}, step=self.step)
+            track({f"timing/{name}": round(elapsed, 4)}, step=self.step)
             logger.info("[step %d] %s done, elapsed=%.4fs", self.step, name, elapsed)
         return False
 
@@ -161,7 +161,7 @@ def time_marker(name: str, step: int):
     t0 = time.time()
     yield
     elapsed = time.time() - t0
-    track({f"timing/{name}": f"{elapsed:.4f}"}, step=step)
+    track({f"timing/{name}": round(elapsed, 4)}, step=step)
     logger.info("[step %d] %s done, elapsed=%.4fs", step, name, elapsed)
 
 
