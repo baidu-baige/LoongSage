@@ -112,7 +112,7 @@ The following models have been validated with the recipes under [`conf/`](conf/)
 | Qwen3-Coder-30B-A3B-Instruct | [`qwen3_coder_30b_a3b/`](conf/qwen3_coder_30b_a3b/): Claude Code, Codex, OpenCode, mini-SWE | H20 × 2–4 |
 | Qwen3-VL-30B-A3B-Instruct | [`qwen3_vl_30b_a3b/`](conf/qwen3_vl_30b_a3b/): GRPO on geo3k (single image) and MMRB (multi-image) | H20 × 1 |
 | Qwen3.8-27B | [`qwen3.8_27b/`](conf/qwen3.8_27b/): DAPO, mini-SWE | H20 × 1 |
-| Qwen4-35B-A3B | [`qwen4_35b_a3b/`](conf/qwen4_35b_a3b/): DAPO, SWE | H20 × 1 |
+| Qwen4-35B-A3B | [`qwen4_35b_a3b/`](conf/qwen4_35b_a3b/): DAPO, SWE | H20 × 1–2 |
 | StartLux-Decision-v1.1-4B-AutoThink | [`rlcd2/`](conf/rlcd2/): RLCD2 | H20 × 1 |
 
 QAT (`trainer.qat`) currently supports DeepSeek-V4.1 (weight and activation QAT) and ERNIE-5.5-Flash (weight QAT only). Other models train in BF16.

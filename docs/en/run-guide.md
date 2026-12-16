@@ -540,6 +540,7 @@ Besides the presets used in the tasks above, `conf/` ships the following ready-t
 | | `bcp_h20_1node` | Qwen3-30B-A3B | BCP retrieval (Task 2) | 1 node x 8 H20 |
 | | `mopd_h20_1node` | Qwen3-30B-A3B | MOPD distillation (Task 3) | 1 node x 8 H20 |
 | `conf/qwen3.8_27b/` | `dapo_h20_1node` | Qwen3.8-27B | DAPO math | 1 node x 8 H20 |
+| `conf/qwen4_35b_a3b/` | `swe_pd_disaggregation_h20_2node` | Qwen4-35B-A3B | mini-SWE (R2E-Gym), PD disaggregation | 2 nodes × H20 |
 | `conf/qwen3_vl_30b_a3b/` | `geo3k_h20_1node` | Qwen3-VL-30B-A3B-Instruct | GRPO geo3k, single image (Task 8) | 1 node x 8 H20 |
 | | `mmrb_h20_1node` | Qwen3-VL-30B-A3B-Instruct | GRPO MMRB, multi-image (Task 8) | 1 node x 8 H20 |
 | `conf/qwen3_coder_30b_a3b/` | `mini_swe_h20_4node` | Qwen3-Coder-30B-A3B | mini-SWE (R2E-Gym) | 4 nodes × H20 |
