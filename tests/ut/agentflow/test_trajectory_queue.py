@@ -3,6 +3,8 @@
 Run: python -m pytest tests/ut/agentflow/test_trajectory_queue.py -v
 """
 import threading
+import time
+from unittest.mock import patch
 
 import pytest
 from coda.agentflow.trajectory_queue import TrajQueue
@@ -1010,3 +1012,62 @@ class TestGroupRm:
         assert queue.claim_group_rm("100") is None
         group = queue.pop_group()
         assert [t.reward for t in group.trajectories] == [0.7, 0.7]
+
+
+class TestConditionNotifyAll:
+    """Ensure add/pop/pop_group wake all waiters on _cond, not just one arbitrary waiter."""
+
+    def test_add_wakes_matching_waiter_even_with_non_matching_waiter(self):
+        queue = TrajQueue(group_sizes={0: 1})
+        non_matching_started = threading.Event()
+        matching_started = threading.Event()
+        results: dict[str, TrajectoryGroup | None] = {}
+
+        def non_matching():
+            non_matching_started.set()
+            results["non_matching"] = queue.wait_for_group(
+                timeout=0.3,
+                will_collect=lambda g: next(iter(g.values())).prompt_id == "p_other",
+            )
+
+        def matching():
+            matching_started.set()
+            results["matching"] = queue.wait_for_group(
+                timeout=2.0,
+                will_collect=lambda g: next(iter(g.values())).prompt_id == "p1",
+            )
+
+        t1 = threading.Thread(target=non_matching)
+        t2 = threading.Thread(target=matching)
+        t1.start()
+        t2.start()
+        non_matching_started.wait(timeout=1.0)
+        matching_started.wait(timeout=1.0)
+        time.sleep(0.05)
+
+        queue.add(Trajectory(trajectory_id="t1", prompt_id="p1", prompt="test_t1"))
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+        assert results["matching"] is not None
+        assert results["matching"].prompt_id == "p1"
+        assert results["non_matching"] is None
+
+    def test_pop_and_pop_group_use_notify_all(self):
+        queue = TrajQueue(group_sizes={0: 1}, maxsize=1)
+        queue.add(Trajectory(trajectory_id="t1", prompt_id="p1", prompt="test_t1"))
+        with patch.object(queue._cond, "notify_all", wraps=queue._cond.notify_all) as mock_notify_all:
+            assert queue.pop("t1") is not None
+            assert mock_notify_all.call_count == 1
+
+            queue.add(Trajectory(trajectory_id="t2", prompt_id="p2", prompt="test_t2"))
+            assert mock_notify_all.call_count == 2
+
+            assert queue.pop() is not None
+            assert mock_notify_all.call_count == 3
+
+            queue.add(Trajectory(trajectory_id="t3", prompt_id="p3", prompt="test_t3"))
+            assert mock_notify_all.call_count == 4
+
+            assert queue.pop_group() is not None
+            assert mock_notify_all.call_count == 5

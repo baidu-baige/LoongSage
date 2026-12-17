@@ -354,3 +354,36 @@ def test_real_tokenizer_trains_answers_but_not_generation_prompt():
     for span, answer in zip(spans, ("4", "6")):
         assert answer in span
         assert not (generation_prompt and generation_prompt in span)
+
+
+# ---------------------------------------------------------------------------
+# create_tokenizer_manager validation
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad_workers", [0, -1])
+def test_create_tokenizer_manager_rejects_non_positive_num_workers(bad_workers):
+    from types import SimpleNamespace
+    from coda.agentflow.tokenizer_manager import create_tokenizer_manager
+
+    cfg = SimpleNamespace(
+        custom_chat_template_path=None,
+        generation_prompt_kwargs=None,
+        manager=SimpleNamespace(mode="thread", num_workers=bad_workers),
+    )
+    with pytest.raises(ValueError, match="num_workers must be >= 1"):
+        create_tokenizer_manager(cfg, model_path="dummy/model")
+
+
+def test_create_tokenizer_manager_defaults_when_num_workers_is_none(monkeypatch):
+    from types import SimpleNamespace
+    from coda.agentflow import tokenizer_manager as tm
+
+    cfg = SimpleNamespace(
+        custom_chat_template_path=None,
+        generation_prompt_kwargs=None,
+        manager=SimpleNamespace(mode="thread", num_workers=None),
+    )
+    monkeypatch.setattr(tm, "load_tokenizer", lambda *_args, **_kwargs: FakeQwenTokenizer())
+    manager = tm.create_tokenizer_manager(cfg, model_path="dummy/model")
+    expected_default = min(4, os.cpu_count() or 1)
+    assert manager.num_workers == expected_default

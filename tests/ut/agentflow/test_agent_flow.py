@@ -1577,6 +1577,23 @@ class TestReleaseSandbox:
         assert "t1" not in af._sandbox_ids
         assert any("delete failed" in r.getMessage() for r in caplog.records)
 
+    @pytest.mark.asyncio
+    async def test_releases_sandbox_when_trajectory_already_removed_from_store(self):
+        """clear() / _release_sandbox() must not KeyError after _emit_terminal_trajectory deletes from store."""
+        af = _make_agent_flow()
+        client = MagicMock()
+        af.ds_sandbox_clients[0] = client
+        af._sandbox_ids["t1"] = "sandbox-1"
+        af._sandbox_ds_indices["t1"] = 0
+        # Trajectory is intentionally absent from af.trajectory_store (already emitted).
+
+        with patch.object(af._resources, "aclose", new_callable=AsyncMock):
+            await af.clear()
+
+        client.delete.assert_called_once_with("sandbox-1")
+        assert "t1" not in af._sandbox_ids
+        assert "t1" not in af._sandbox_ds_indices
+
 
 class TestExecuteSingleTurn:
     """completion_params from data-source config must be merged into the POST body."""
