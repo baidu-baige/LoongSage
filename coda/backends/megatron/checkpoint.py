@@ -40,8 +40,7 @@ def save_checkpoint(model, optimizer, scheduler, ckpt_path, async_save=False,
                     finalize_fn=None, use_distributed_optimizer=False, optimizer_sharding_type=None):
     """Save model, optimizer, scheduler and RNG states to a distributed checkpoint."""
     start_time = time.time()
-    if async_save:
-        async_calls.maybe_finalize_async_calls(blocking=True)
+    async_calls.maybe_finalize_async_calls(blocking=True)
     # Unwrap DDP module wrapper if present
     model = unwrap_model(model)
     metadata = _build_sharded_state_dict_metadata(use_distributed_optimizer, optimizer_sharding_type)

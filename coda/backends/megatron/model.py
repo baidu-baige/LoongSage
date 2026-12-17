@@ -705,9 +705,9 @@ def forward_teacher(
             target_list, cp_partition_mode=cp_partition_mode,
         )[0]
 
-        # The output_layer pre-hook has already fired during the forward above,
-        # so this microbatch's hidden is now at the front of the FIFO.
-        hidden = hidden_cache.pop(0) if hook_handle else None
+        # The output_layer pre-hook has already fired during the forward above
+        # (only on model[-1]), so this microbatch's hidden is at the front of the FIFO.
+        hidden = hidden_cache.pop(0) if (hook_handle and model_chunk is model[-1]) else None
 
         return output, partial(
             _collect_teacher_outputs,
