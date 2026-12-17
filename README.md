@@ -32,6 +32,7 @@ A production-grade, high-efficiency Agentic RL framework for frontier LLMs with 
 ______________________________________________________________________
 
 **LoongSage** is a post-training reinforcement learning framework for Large Language Models (LLMs), with Ray as the scheduling foundation, Megatron-Core as the training backend, and SGLang as the inference backend. It focuses on: **Training ultra-large models with a minimalist architecture**, **supporting zero-intrusion access for any agent**, **and providing system-level training-inference consistency guarantees.**
+Developed by the [Baidu AI Cloud Baige team](https://cloud.baidu.com/product/aihc.html)
 
 ______________________________________________________________________
 
