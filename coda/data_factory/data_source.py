@@ -517,6 +517,7 @@ class RolloutDataSourceWithBuffer(RolloutDataSource):
         if state_dict is None:
             return None
 
+        self.buffer.clear()
         unused = state_dict.get("unused_prompt_list", [])
         rollout_n = int(self.ds_config.num_trajectories_per_prompt)
         for prompt_info in unused:

@@ -179,7 +179,8 @@ def bcp_pre_process(data: dict, prompt_key: str) -> dict:
     ):
         return data
 
-    query_id = str(data.get("query_id") or "")
+    raw_query_id = data.get("query_id")
+    query_id = "" if raw_query_id is None else str(raw_query_id)
     question = _decrypt_bcp_field(str(data.get("query") or "")).strip()
     answer = _decrypt_bcp_field(str(data.get("answer") or "")).strip()
     if not question:
@@ -234,7 +235,7 @@ def r2e_gym_pre_process(data: dict, prompt_key: str) -> dict:
     Raises:
         ValueError: If any field required by the agent or the reward is missing or blank.
     """
-    if data.get("metadata", {}).get("instance_id"):
+    if (data.get("metadata") or {}).get("instance_id"):
         return data
     fields = {}
     for key in R2E_GYM_SOURCE_COLUMNS:
