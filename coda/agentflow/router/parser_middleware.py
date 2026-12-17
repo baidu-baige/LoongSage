@@ -188,6 +188,7 @@ class ParserMiddleware(BaseHTTPMiddleware):
                     is_eval=trajectory.is_eval,
                     image_data=turn_ctx.image_data,
                 )
+                request.state.prompt_len = len(turn_ctx.input_ids)
 
                 # 2. Forward to LLM worker and parse response
                 response = await call_next(request)
