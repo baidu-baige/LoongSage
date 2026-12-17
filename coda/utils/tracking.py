@@ -294,7 +294,7 @@ class Tracking:
         tracking = config_dict["tracking"]
         # wandb_run_id is None if this is a new run, otherwise it's the run_id to attach to.
         run_id = tracking.get("wandb_run_id")
-        wandb_args = dict(tracking.get("wandb_args", {}))
+        wandb_args = dict(tracking.get("wandb_args") or {})
 
         active_run = wandb.init(
             project=project_name,
@@ -456,8 +456,9 @@ def time_tracker(func=None, func_name: Optional[str] = None):
 
         def _log_elapsed(elapsed: float, step: Optional[int]) -> None:
             # Only main rank reports timing metrics
-            if torch.distributed.get_rank() != 0:
-                return
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                if torch.distributed.get_rank() != 0:
+                    return
 
             
             tracker = Tracking.get_instance()
@@ -575,15 +576,25 @@ class ValidationGenerationsLogger:
             # Initialize the table on first call
             self.validation_table = wandb.Table(columns=columns)
 
+        existing_columns = list(self.validation_table.columns)
+        existing_data = [list(row) for row in self.validation_table.data]
+
+        if len(columns) < len(existing_columns):
+            columns = existing_columns
+        elif len(columns) > len(existing_columns):
+            pad_len = len(columns) - len(existing_columns)
+            existing_data = [row + [None] * pad_len for row in existing_data]
+
         # Create a new table with same columns and existing data
         # Workaround for https://github.com/wandb/wandb/issues/2981#issuecomment-1997445737
-        new_table = wandb.Table(columns=columns, data=self.validation_table.data)
+        new_table = wandb.Table(columns=columns, data=existing_data)
 
         # Add new row with all data
-        row_data = []
-        row_data.append(step)
+        row_data = [step]
         for traj in trajectories:
             row_data.extend(traj)
+        if len(row_data) < len(columns):
+            row_data.extend([None] * (len(columns) - len(row_data)))
 
         new_table.add_data(*row_data)
 

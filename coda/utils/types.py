@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Optional
+import types
+from typing import Any, Optional, Union, get_args, get_origin
 
 import torch
 
@@ -102,12 +103,21 @@ def to_torch_dtype(v: torch.dtype | str) -> torch.dtype:
     return v
 
 
+def _unwrap_optional(hint: Any) -> Any:
+    """Unwrap ``Optional[T]`` / ``T | None`` to ``T`` when there is a single non-None type."""
+    if get_origin(hint) in (Union, types.UnionType):
+        non_none = [arg for arg in get_args(hint) if arg is not type(None)]
+        if len(non_none) == 1:
+            return non_none[0]
+    return hint
+
+
 def convert_overrides(overrides: dict[str, Any], hints: dict[str, Any]) -> dict[str, Any]:
     """Turn yaml strings into the dtypes / Enums the config fields declare."""
     converted = {}
     for k, v in overrides.items():
-        hint = hints.get(k)
-        if hint is torch.dtype or hint is Optional[torch.dtype]:
+        hint = _unwrap_optional(hints.get(k))
+        if hint is torch.dtype:
             v = to_torch_dtype(v)
         elif isinstance(hint, type) and issubclass(hint, Enum) and isinstance(v, str):
             # e.g. attention_backend: flash -> AttnBackend.flash. Megatron's enums
