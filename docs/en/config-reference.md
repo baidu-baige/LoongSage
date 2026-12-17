@@ -47,7 +47,7 @@ Switches that turn on the "rollout runs concurrently with training" pipeline. Se
 
 ## 3. Data sources (`data_source` / `data_sources`)
 
-`data_source` defines the default fields for a single data source; `data_sources` is the actual list used at runtime. Each list element inherits from `data_source` and may override individual fields, including its own `sandbox` backend. Fully-async mode currently supports exactly one data source.
+`data_source` defines the default fields for a single data source; `data_sources` is the actual list used at runtime. Each list element inherits from `data_source` and may override individual fields, including its own `sandbox` backend. Fully-async mode supports multiple data sources, maintaining a dedicated `PipelineBuffer` and sliding-window strategy per data source.
 
 ### 3.1 `dataset` sub-node
 
@@ -388,7 +388,7 @@ The dependencies below span multiple sections and are the most common pitfalls w
   - `colocate: false`
   - `run_mode: default`
   - `rollout.sampler.num_oversample: 0` (extra capacity is provided by `fully_async.stale_steps`)
-- Only a single entry in `data_sources` is supported today.
+- Multiple entries in `data_sources` are supported; each data source uses its own `PipelineBuffer` and sliding-window strategy, and each step drains `data_sources[i].num_prompts_per_step` groups from each source to preserve exact per-source proportions.
 - `B × N` must be divisible by `trainer.mini_batch_size`, as in synchronous mode. Here `B = num_prompts_per_step`, `N = num_trajectories_per_prompt`, `M = mini_batch_size`. The trainer fetches a whole step (`B` groups) at a time, so `M` need not be a multiple of `N`.
 
 ### 11.4 Partial rollout

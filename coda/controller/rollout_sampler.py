@@ -157,14 +157,20 @@ class RolloutSampler:
         self.is_fully_async = config.fully_async.enable
 
         if self.is_fully_async:
-            # The trainer pulls one whole step per call (fully_async supports a
-            # single data source); mini-batches are split inside the train worker.
-            self._groups_per_step = int(config.data_sources[0].num_prompts_per_step)
+            # The trainer pulls one whole step per call, draining each data
+            # source's quota from its own PipelineBuffer; mini-batches are split
+            # inside the train worker.
+            self._groups_per_step_by_ds: dict[int, int] = {
+                ds_index: int(ds_cfg.num_prompts_per_step)
+                for ds_index, ds_cfg in enumerate(config.data_sources)
+            }
+            self._groups_per_step = sum(self._groups_per_step_by_ds.values())
             self._stopped = False
             self._run_gate = threading.Event()
             self._run_gate.set()  # initially not paused
             self._cleanup_done = threading.Event()
             self._cleanup_done.set()  # initially "done" (no cleanup pending)
+            self._collector_paused = threading.Event()
 
             self.step = 0
 
@@ -176,10 +182,18 @@ class RolloutSampler:
             # Original None. If any thread encounter an error, pass it to trainer via this.
             self._fatal_error: Optional[BaseException] = None
 
-            self.pipeline_buf = PipelineBuffer(is_stopped=self.is_stopped)
+            self.pipeline_bufs: dict[int, PipelineBuffer] = {
+                ds_index: PipelineBuffer(is_stopped=self.is_stopped)
+                for ds_index in range(len(config.data_sources))
+            }
 
             # Background thread that continuously scans traj_queue for complete groups
             self._collector_thread = threading.Thread(target=self._collect_groups_loop, daemon=True)
+
+    @property
+    def pipeline_buf(self) -> PipelineBuffer:
+        """Backward-compatible accessor for the first data source's PipelineBuffer."""
+        return self.pipeline_bufs[0]
 
     def _need_eval(self, step: int) -> bool:
         """Whether this rollout round should co-dispatch eval.
@@ -202,6 +216,18 @@ class RolloutSampler:
             task.add_done_callback(task_set.discard)
         return traj_groups
 
+    async def _drain_ds(self, ds_index: int, count: int) -> list[TrajectoryGroup]:
+        """Drain up to ``count`` groups from ``pipeline_bufs[ds_index]``."""
+        buf = self.pipeline_bufs[ds_index]
+        ds_groups: list[TrajectoryGroup] = []
+        for _ in range(count):
+            item = await buf.async_get()
+            if item is None:
+                self._check_error()
+                break
+            ds_groups.append(item)
+        return ds_groups
+
     async def __call__(
         self,
         step: int,
@@ -212,13 +238,11 @@ class RolloutSampler:
         if self.is_fully_async:
             # fully_async runs rollout in a background thread; skip in-round eval
             # to avoid contending with it for the shared inference engine.
-            groups = []
-            for _ in range(self._groups_per_step):
-                item = await self.pipeline_buf.async_get()
-                if item is None:
-                    self._check_error()
-                    break
-                groups.append(item)
+            per_ds_groups = await asyncio.gather(*(
+                self._drain_ds(ds_index, count)
+                for ds_index, count in self._groups_per_step_by_ds.items()
+            ))
+            groups = [g for ds_groups in per_ds_groups for g in ds_groups]
             self._this_step_traj.extend(t for g in groups for t in g.trajectories)
             return groups
         elif self.config.rollout.sampler.name == "dynamic":
@@ -258,8 +282,13 @@ class RolloutSampler:
 
     def _flush_rollout_metrics(self) -> None:
         """Report accumulated rollout metrics for the current step (fully async only)."""
-        metrics = {'rollout/pipeline_buf_size': self.pipeline_buf.qsize,
-                   'rollout/filter_drop': self._dropped_count}
+        metrics = {
+            'rollout/pipeline_buf_size': sum(buf.qsize for buf in self.pipeline_bufs.values()),
+            'rollout/filter_drop': self._dropped_count,
+        }
+        if len(self.pipeline_bufs) > 1:
+            for ds_index, buf in self.pipeline_bufs.items():
+                metrics[f'rollout_per_ds/ds{ds_index}_pipeline_buf_size'] = buf.qsize
         self._dropped_count = 0
         if self._this_step_traj:
             metrics['rollout/partial_ratio'] = self.calculate_partial_ratio(self._this_step_traj)
@@ -282,7 +311,10 @@ class RolloutSampler:
         the trainer has not consumed yet. The pipeline continues to own and
         serve the original groups after the checkpoint is written.
         """
-        return self.pipeline_buf.snapshot()
+        groups: list[TrajectoryGroup] = []
+        for buf in self.pipeline_bufs.values():
+            groups.extend(buf.snapshot())
+        return groups
 
     def resume(self) -> None:
         """Resume rollout loop. Advances step (new weight version)."""
@@ -300,6 +332,7 @@ class RolloutSampler:
         self._stopped = True
         self._run_gate.set()
         self._cleanup_done.set()
+        self._collector_paused.set()
 
     def _check_error(self) -> None:
         """Called by main thread to re-raise background thread errors."""
@@ -307,10 +340,11 @@ class RolloutSampler:
             raise RuntimeError("Background thread crashed") from self._fatal_error
 
     def _collect_groups_loop(self) -> None:
-        """Background thread: continuously scan traj_queue for complete groups and put them into pipeline_buf.
+        """Background thread: continuously scan traj_queue for complete groups and put them into pipeline_bufs.
 
         This thread runs independently of the rollout_loop. It pops complete groups from traj_queue,
-        applies pre-processing (data filter, metrics), and puts valid groups into pipeline_buf.
+        applies pre-processing (data filter, metrics), and puts valid groups into the corresponding
+        data source's pipeline_buf.
 
         Thread safety: strategy.on_collected() is protected by the lock inside _ThreadSafeStrategy,
         so calling it directly here is safe without additional synchronization.
@@ -318,34 +352,44 @@ class RolloutSampler:
         logger.info("[fully_async] _collect_groups_loop started")
         try:
             while not self._stopped:
+                if self.is_paused():
+                    self._collector_paused.set()
+                    if not self.wait_if_paused():
+                        break
+                    self._collector_paused.clear()
+                    continue
+
                 group = self.traj_queue.wait_for_group(timeout=0.9, will_collect=self._strategy.will_collect)
                 if group is None:
                     continue
 
                 prompt_id = group.prompt_id
+                ds_index = group.trajectories[0].ds_index
 
                 # Pre-process (filter, metrics)
                 group = self._pre_process(group, self.step)
                 if group is None:
                     self._dropped_count += 1
-                    self._strategy.on_collected(prompt_id)
+                    self._strategy.on_collected(ds_index, prompt_id)
                     continue
 
-                ok = self.pipeline_buf.put(group)
-                self._strategy.on_collected(prompt_id)
+                ok = self.pipeline_bufs[ds_index].put(group)
+                self._strategy.on_collected(ds_index, prompt_id)
                 if not ok:
                     break
         except Exception as e:
             self._set_fatal_error(e)
+        finally:
+            self._collector_paused.set()
 
     async def rollout_loop(self) -> None:
         """Continuously generate trajectories; complete groups are collected by _collect_groups_loop.
 
-        Dispatch logic is delegated to a SlidingWindowStrategy instance, making the loop
+        Dispatch logic is delegated to a MultiSourceSlidingWindowStrategy instance, making the loop
         strategy-agnostic. New strategies only need to implement the strategy interface.
         """
         running_tasks: set = set()
-        self._strategy = create_strategy(self.config)
+        self._strategy = MultiSourceSlidingWindowStrategy(self.config)
 
         logger.info("[fully_async] rollout_loop started at step=%d", self.step)
 
@@ -357,6 +401,8 @@ class RolloutSampler:
                 if self.is_paused():
                     await self._cleanup(running_tasks, self.step, wait=not self.config.rollout.partial)
                     running_tasks = set()
+                    if self._collector_thread.is_alive():
+                        await asyncio.to_thread(self._collector_paused.wait)
                     self._strategy.on_reset()
                     self._cleanup_done.set()
 
@@ -364,11 +410,13 @@ class RolloutSampler:
                     if not self.wait_if_paused():
                         break
 
-                dispatch_count = self._strategy.compute_dispatch_count(self.pipeline_buf.qsize)
-                if dispatch_count > 0:
-                    # fully_async invariant: single data source enforced by Trainer._validate_config
-                    dispatched = self._trigger_generation(dispatch_count, self.step, running_tasks, ds_index=0)
-                    self._strategy.on_dispatched(dispatched)
+                for ds_index, buf in self.pipeline_bufs.items():
+                    dispatch_count = self._strategy.compute_dispatch_count(ds_index, buf.qsize)
+                    if dispatch_count > 0:
+                        dispatched = self._trigger_generation(
+                            dispatch_count, self.step, running_tasks, ds_index=ds_index
+                        )
+                        self._strategy.on_dispatched(ds_index, dispatched)
 
                 # Sleep briefly to avoid busy-spinning; the collector thread handles queue draining
                 await asyncio.sleep(1.0)
@@ -898,3 +946,49 @@ def create_strategy(config) -> SlidingWindowStrategy:
             f"Available: {list_sliding_window_strategies()}"
         )
     return _ThreadSafeStrategy(get_sliding_window_strategy(name)(config))
+
+
+class _DSConfigView:
+    """Lightweight config proxy exposing a single data_sources[0] entry."""
+
+    def __init__(self, config, ds_index: int):
+        self._config = config
+        self.data_sources = [config.data_sources[ds_index]]
+
+    def __getattr__(self, name: str):
+        return getattr(self._config, name)
+
+
+class MultiSourceSlidingWindowStrategy:
+    """Routes sliding-window dispatch and collection across per-data-source strategies."""
+
+    def __init__(self, config):
+        """Create one thread-safe SlidingWindowStrategy per data source."""
+        self._strategies: dict[int, SlidingWindowStrategy] = {
+            ds_index: create_strategy(_DSConfigView(config, ds_index))
+            for ds_index in range(len(config.data_sources))
+        }
+
+    def compute_dispatch_count(self, ds_index: int, buf_qsize: int) -> int:
+        """Return how many new groups to dispatch for ``ds_index``."""
+        return self._strategies[ds_index].compute_dispatch_count(buf_qsize)
+
+    def on_dispatched(self, ds_index: int, groups: list[TrajectoryGroup]) -> None:
+        """Record dispatched groups for ``ds_index``."""
+        self._strategies[ds_index].on_dispatched(groups)
+
+    def on_collected(self, ds_index: int, prompt_id: str) -> None:
+        """Record collected prompt_id for ``ds_index``."""
+        self._strategies[ds_index].on_collected(prompt_id)
+
+    def on_reset(self) -> None:
+        """Reset all per-data-source strategies."""
+        for strategy in self._strategies.values():
+            strategy.on_reset()
+
+    def will_collect(self, group: dict[str, Trajectory]) -> bool:
+        """Route collection eligibility check to the group's data-source strategy."""
+        if not group:
+            return False
+        ds_index = next(iter(group.values())).ds_index
+        return self._strategies[ds_index].will_collect(group)
