@@ -75,9 +75,13 @@ class BrowseCompPlusReward(RewardFunction):
                     args = json.loads(fn.get("arguments", "{}"))
                 except (json.JSONDecodeError, TypeError):
                     args = {}
+                if not isinstance(args, dict):
+                    args = {}
                 if name == "search":
                     n_search += 1
-                    queries.extend(args.get("query_list", []))
+                    query_list = args.get("query_list")
+                    if isinstance(query_list, (list, tuple)):
+                        queries.extend(query_list)
                 elif name == "open_page":
                     n_open_page += 1
                 elif name == "finish":
@@ -86,15 +90,31 @@ class BrowseCompPlusReward(RewardFunction):
 
         # Process reward
         process = 0.0
-        if n_finish > 0:                                  process += 0.2
-        if queries and len(queries) == len(set(queries)): process += 0.2
-        if n_open_page > 0:                               process += 0.1
+        if n_finish > 0:
+            process += 0.2
+        if queries:
+            try:
+                unique_queries = len(set(queries))
+            except TypeError:
+                unique_queries = len(
+                    {q if isinstance(q, str) else json.dumps(q, sort_keys=True, default=str) for q in queries}
+                )
+            if len(queries) == unique_queries:
+                process += 0.2
+        if n_open_page > 0:
+            process += 0.1
 
         # Outcome reward
         if isinstance(label, str):
             ground_truth = label
+        elif isinstance(label, dict):
+            ground_truth = label.get("ground_truth")
+            if ground_truth is None:
+                ground_truth = label.get("value")
+            if ground_truth is None:
+                ground_truth = ""
         else:
-            ground_truth = label.get("ground_truth") or label.get("value") or ""
+            ground_truth = ""
         outcome = _outcome_reward(predicted_answer, ground_truth)
 
         score = process + outcome
