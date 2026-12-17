@@ -116,6 +116,7 @@ class ReplicaGroup:
                 base_gpu_id=base_gpu_id,
                 engine_args=self.replica_config.sglang_args,
                 num_gpus_per_replica=self.replica_config.num_gpus_per_replica,
+                rank_offset=self.rank_offset,
             )
  
             rollout_engines.append((global_rank, rollout_engine))

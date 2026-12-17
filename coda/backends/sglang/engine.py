@@ -130,6 +130,7 @@ class SglangEngine(RolloutWorker):
             base_gpu_id=self.base_gpu_id,
             engine_args=self.engine_args,
             num_gpus_per_replica=self.num_gpus_per_replica,
+            rank_offset=self.rank_offset,
         )
 
         self.node_rank = server_args_dict["node_rank"]
@@ -410,6 +411,7 @@ def _compute_server_args(
     base_gpu_id: int | None = None,
     engine_args: dict | None = None,
     num_gpus_per_replica: int | None = None,
+    rank_offset: int = 0,
 ):
     """Compute SGLang server arguments from configuration.
 
@@ -425,12 +427,13 @@ def _compute_server_args(
         base_gpu_id: Base GPU ID for this engine.
         engine_args: SGLang server arguments.
         num_gpus_per_replica: Number of GPUs per replica.
+        rank_offset: Starting global rank of this engine's replica group.
 
     Returns:
         dict: Dictionary of SGLang ServerArgs.
     """
     nnodes = max(1, num_gpus_per_replica // config.rollout.num_gpus_per_node)
-    node_rank = rank % nnodes
+    node_rank = (rank - rank_offset) % nnodes
     kwargs = {
         "trust_remote_code": True,
         "random_seed": 42 + rank,
@@ -508,27 +511,25 @@ def _run_server(server_args: ServerArgs):
 
     http_server.launch_server(server_args)
 
-def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process | None:
+def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
     """Launch a SGLang HTTP server in a separate process.
 
     Args:
         server_args: ServerArgs containing the server configuration.
 
     Returns:
-        multiprocessing.Process: The server process, or None for non-master nodes.
+        multiprocessing.Process: The server process.
     """
     multiprocessing.set_start_method("spawn", force=True)
     p = multiprocessing.Process(target=_run_server, args=(server_args,))
     p.start()
 
-    if server_args.node_rank != 0:
-        return None
-
-    _wait_server_healthy(
-        base_url=server_args.url(),
-        api_key=server_args.api_key,
-        is_process_alive=lambda: p.is_alive(),
-    )
+    if server_args.node_rank == 0:
+        _wait_server_healthy(
+            base_url=server_args.url(),
+            api_key=server_args.api_key,
+            is_process_alive=lambda: p.is_alive(),
+        )
 
     return p
 
