@@ -138,6 +138,28 @@ Sandbox 后端配置属于数据源，可在单数据源模板 `data_source.sand
 | `sglang_replicas.decode.num_gpus_per_replica` | `8` | 单个 decode replica 的 GPU 数。 |  |
 | `sglang_replicas.decode.sglang_args` | `{disable_cuda_graph: false}` | 为 decode replica 覆盖 `rollout.sglang_args`（decode 通常需要开启 CUDA graph）。 | 只影响 decode replica。 |
 
+#### 投机解码 rollout（`speculative.rollout`）
+
+P1 内建投机解码：通过 `speculative.rollout.enable: true` 激活。P1 只做 serving
+加速：draft 保持冻结，只更新 target 模型。
+
+| 字段 | 默认值 | 说明 | 约束 |
+| --- | --- | --- | --- |
+| `speculative.rollout.enable` | `false` | 启用内建投机解码。 | 不引入通用扩展点。 |
+| `speculative.rollout.apply_to` | `auto` | 投机目标 replica：`auto`、`regular`、`decode`。 | `auto` = regular，PD 模式为 decode 目标；prefill 仅同步协调参数。 |
+| `speculative.rollout.algorithm` | `null` | `eagle`、`eagle3`、`nextn`、`standalone`、`ngram`、`dflash`、`dspark`、`uno`。 | enable=true 时必填。 |
+| `speculative.rollout.draft_model_path` | `null` | draft checkpoint 路径。 | eagle/eagle3/standalone/dflash/dspark 必填；nextn/ngram 可选。 |
+| `speculative.rollout.draft_load_format` | `auto` | draft 加载格式。 | 不要继承 `rollout.sglang_args.load_format: dummy`，否则 draft 随机初始化。 |
+| `speculative.rollout.num_steps` / `eagle_topk` / `num_draft_tokens` | `null` | SGLang 投机解码参数。 | 设置时必须 > 0。 |
+| `speculative.rollout.options` | `{}` | 其他 `speculative_*` SGLang `ServerArgs` 字段。 | 未知 key 会被拒绝。 |
+| `speculative.rollout.metrics.enabled` | `true` | 是否采集 acceptance 指标。 | 依赖 SGLang `enable_metrics`。 |
+| `speculative.rollout.allow_unverified_combinations` | `false` | 是否允许 R3/多模态组合。 | 默认拒绝。 |
+
+PD 分离时，`apply_to=auto` 选择 decode 作为投机目标。SGLang 的 EAGLE-family
+PD handoff 需要 prefill 侧使用相同的投机参数来产出 draft seed 元数据与 hidden
+states，因此非 `ngram` 算法会把内建协调参数同步到 prefill；`ngram` 保持
+decode-only，prefill 删除 `speculative_*`。verify/加速与指标采集仍只在 decode 上。
+
 ### 4.3 sampler / filter / eval
 
 | 参数 | 默认 | 说明 | 约束 |

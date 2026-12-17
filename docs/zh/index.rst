@@ -48,6 +48,7 @@ LoongSage 文档
    pd-disaggregation.md
    train-inference-consistency.md
    model-checkpointing.md
+   speculative-decoding.md
 
 .. toctree::
    :maxdepth: 1
