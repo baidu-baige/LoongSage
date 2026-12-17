@@ -360,6 +360,7 @@ trainer:
   num_gpus_per_node: 8
   use_rollout_log_probs: false
   use_rollout_routing_replay: false
+  freeze_moe_router: false
   use_fp32_lm_head: false
   # Forward-only train worker: skip DDP (no grad buffer) and the optimizer/scheduler.
   # The worker only holds weights and syncs them to the rollout engines, so it never
