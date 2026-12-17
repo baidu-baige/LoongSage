@@ -161,7 +161,7 @@ class TeacherCtx:
             # With sequence parallelism, hidden is sharded across TP in the seq dim.
             # All-gather to reconstruct the full sequence before splitting by trajectory.
             tp_size = mpu.get_tensor_model_parallel_world_size()
-            if tp_size > 1 and hidden.size(0) < sum(self.total_lengths):
+            if tp_size > 1 and hidden.size(0) < self.logits().size(0):
                 tp_group = mpu.get_tensor_model_parallel_group()
                 gathered = [torch.empty_like(hidden) for _ in range(tp_size)]
                 dist.all_gather(gathered, hidden.contiguous(), group=tp_group)
@@ -369,10 +369,11 @@ class KLCtx:
             packed, _ = slice_cp_packed(
                 self.batch[name], self.cp_partition_mode, pad_value=0, pad_multiplier=0
             )
+            student_lens = [t.size(0) for t in self.student_logits()]
+            # Truncate tail-pad (e.g. contiguous cp=1, tp>1) to match student logits length.
+            packed = packed[:sum(student_lens)]
             # Split back into per-traj list using student logits lengths as reference.
-            self._cache[name] = list(
-                packed.split([t.size(0) for t in self.student_logits()])
-            )
+            self._cache[name] = list(packed.split(student_lens))
         return self._cache[name]
 
     def free_teacher_logits(self) -> None:
