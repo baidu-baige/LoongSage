@@ -608,9 +608,14 @@ class TrajectoryParser:
         # Every helper below that needs an image's sha256 goes through this memo, so the request
         # decodes and hashes each image once instead of once per helper.
         hashes = ImageHashCache()
-        if tools:
-            trajectory.metadata[_REQUEST_TOOLS_KEY] = copy.deepcopy(tools)
-        turn_tools = trajectory.metadata.get(_REQUEST_TOOLS_KEY)
+        if request_kind != "collab_spawn":
+            if tools:
+                trajectory.metadata[_REQUEST_TOOLS_KEY] = copy.deepcopy(tools)
+            turn_tools = trajectory.metadata.get(_REQUEST_TOOLS_KEY)
+        else:
+            # Subagent turns are excluded from mainline training and must neither
+            # overwrite the mainline's saved tools nor inherit them when omitted.
+            turn_tools = copy.deepcopy(tools) if tools else None
 
         # case 1: first turn — tokenize full messages as the trajectory's root segment.
         if not trajectory.tokens:
