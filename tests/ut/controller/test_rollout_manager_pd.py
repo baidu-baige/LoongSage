@@ -225,7 +225,7 @@ class TestRankBasePlan:
 
 
 class TestStagedMemoryOps:
-    """Release has a direction; resume does not. Regular keeps the single fan-out."""
+    """PD stages offload (prefill -> decode) and onload (decode -> prefill). Regular keeps single fan-out."""
 
     @staticmethod
     def _record_barriers(monkeypatch, journal):
@@ -250,6 +250,15 @@ class TestStagedMemoryOps:
         manager.offload(tags=["kv_cache"])
         assert journal == [("offload", "regular", ["kv_cache"])]
 
+    def test_regular_onload_stays_single_stage(self, monkeypatch):
+        manager, journal = make_manager([("regular", 8, 2)])
+        self._record_barriers(monkeypatch, journal)
+        manager.onload(tags=["kv_cache"])
+        assert journal == [
+            ("onload", "regular", ["kv_cache"]),
+            ("barrier", None, None),
+        ]
+
     def test_pd_offload_waits_for_prefill_before_decode(self, monkeypatch):
         """Prefill may still be RDMA-writing into regions decode is about to drop."""
         manager, journal = make_manager([("prefill", 8, 1), ("decode", 2, 2)])
@@ -261,25 +270,26 @@ class TestStagedMemoryOps:
         ]
         assert [e[1] for e in journal if e[0] == "offload"] == ["prefill", "decode"]
 
-    def test_pd_onload_kv_is_a_single_fan_out(self, monkeypatch):
-        """Resume has no cross-engine dependency, so both halves go concurrently.
-
-        Each half only registers its own pool with its own NIC, decode's new address
-        reaches prefill through the next step's per-request bootstrap rather than here,
-        and no request can arrive before health monitoring resumes.
-        """
+    def test_pd_onload_kv_waits_for_decode_before_prefill(self, monkeypatch):
+        """Decode must re-register KV memory regions before prefill resumes."""
         manager, journal = make_manager([("prefill", 8, 1), ("decode", 2, 2)])
         self._record_barriers(monkeypatch, journal)
         manager.onload_kv()
-        assert [entry[0] for entry in journal] == ["onload", "onload", "barrier"]
+        assert [entry[0] for entry in journal] == [
+            "onload", "barrier", "onload", "barrier",
+        ]
+        assert [e[1] for e in journal if e[0] == "onload"] == ["decode", "prefill"]
         assert {entry[2][0] for entry in journal if entry[0] == "onload"} == {"kv_cache"}
 
-    def test_onload_weights_is_not_staged(self, monkeypatch):
-        """The WEIGHTS tag never touches the RDMA memory regions."""
+    def test_pd_onload_weights_waits_for_decode_before_prefill(self, monkeypatch):
+        """PD onload stages decode before prefill regardless of tags."""
         manager, journal = make_manager([("prefill", 8, 1), ("decode", 2, 1)])
         self._record_barriers(monkeypatch, journal)
         manager.onload_weights()
-        assert [entry[0] for entry in journal] == ["onload", "onload", "barrier"]
+        assert [entry[0] for entry in journal] == [
+            "onload", "barrier", "onload", "barrier",
+        ]
+        assert [e[1] for e in journal if e[0] == "onload"] == ["decode", "prefill"]
         assert {entry[2][0] for entry in journal if entry[0] == "onload"} == {"weights"}
 
     def test_is_pd_disaggregated_reflects_the_groups(self):
