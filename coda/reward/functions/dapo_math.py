@@ -38,9 +38,18 @@ class DapoMathReward(RewardFunction):
         super().__init__(config)
         self.overlong_penalty_length = float(self.config.get("overlong_penalty_length", 0.0))
 
-    def __call__(self, messages: list[dict], label, context: dict, **kwargs) -> Reward:
+    def __call__(self, messages: list[dict], label, context: dict | None = None, **kwargs) -> Reward:
         """Compute reward by comparing the last assistant message's answer against the label."""
-        ground_truth_str = label.get("ground_truth")
+        if isinstance(label, dict):
+            raw_gt = label.get("ground_truth")
+            ground_truth_str = str(raw_gt) if raw_gt is not None else ""
+        elif isinstance(label, str):
+            ground_truth_str = label
+        else:
+            ground_truth_str = ""
+        if not ground_truth_str.strip():
+            return Reward(final_reward=0.0, is_valid=False, is_correct=False)
+
         solution_str = ""
         for msg in reversed(messages):
             if msg.get("role") == "assistant" and msg.get("content"):
@@ -51,7 +60,8 @@ class DapoMathReward(RewardFunction):
         logger.info(f"extract answer text: {solution_str}")
         result = compute_score(solution_str, ground_truth_str)
         score, predicted = result["score"], result["pred"]
-        response_length = len(context["loss_masks"])
+        loss_masks = (context or {}).get("loss_masks")
+        response_length = len(loss_masks) if loss_masks is not None else 0
         penalty = self._overlong_penalty(response_length, kwargs.get("max_tokens"))
         final_score = score - penalty
         logger.info(f"predicted={predicted}, ground_truth={ground_truth_str}, score={score}, "
@@ -59,7 +69,7 @@ class DapoMathReward(RewardFunction):
         return Reward(final_reward=final_score, is_correct=score > 0)
 
     def _overlong_penalty(self, response_length, max_length):
-        if self.overlong_penalty_length <= 0:
+        if self.overlong_penalty_length <= 0 or max_length is None:
             return 0
         expect_length = max(max_length - self.overlong_penalty_length, 0)
         exceed_length = response_length - expect_length

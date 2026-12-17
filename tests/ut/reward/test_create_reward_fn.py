@@ -60,3 +60,7 @@ def test_call_missing_when_group_rm_disabled():
 def test_sync_group_rm_rejected():
     with pytest.raises(ValueError, match="must be an async def"):
         create_reward_fn({"name": "_test_sync_group", "group_rm": True})
+
+
+def test_omitted_group_rm_defaults_to_false():
+    assert isinstance(create_reward_fn({"name": "_test_call_only"}), _CallOnly)

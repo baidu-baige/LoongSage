@@ -27,9 +27,10 @@ import re
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from coda.agentflow.sandbox.base import SandboxClient
+if TYPE_CHECKING:
+    from coda.agentflow.sandbox.base import SandboxClient
 from coda.reward import register_reward
 from coda.reward.base import RewardFunction
 from coda.reward.reward import Reward
@@ -218,12 +219,12 @@ def _parse_pytest_log(log: str) -> dict[str, str]:
     results: dict[str, str] = {}
     for line in log.split("short test summary info")[1].splitlines():
         line = line.strip()
-        if "PASSED" in line:
-            results[".".join(line.split("::")[1:]).split(" - ")[0]] = "PASSED"
-        elif "FAILED" in line:
-            results[".".join(line.split("::")[1:]).split(" - ")[0]] = "FAILED"
-        elif "ERROR" in line:
-            results[".".join(line.split("::")[1:]).split(" - ")[0]] = "ERROR"
+        match = re.match(r"^(PASSED|FAILED|ERROR)\s+", line)
+        if not match or "::" not in line:
+            continue
+        test_name = ".".join(line.split("::")[1:]).split(" - ")[0].strip()
+        if test_name:
+            results[test_name] = match.group(1)
     return results
 
 

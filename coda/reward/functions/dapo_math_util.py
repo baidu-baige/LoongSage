@@ -211,7 +211,7 @@ def is_correct_strict_box(
     # Extract the relevant part of the prediction
     if pause_tokens_index is not None:
         assert len(pause_tokens_index) == 4
-        pred = pred[pause_tokens_index[-1] - 100 :]
+        pred = pred[max(0, pause_tokens_index[-1] - 100) :]
     else:
         pred = pred[-100:]
 
