@@ -586,6 +586,74 @@ class TestGetDpShardFromRay(unittest.TestCase):
         with self.assertRaises(KeyError):
             self._get_result(data)
 
+    # --- flattened shard (put_dp_shards_to_ray format) ---
+
+    def test_flattened_shard_without_segments_or_triplets(self):
+        mm_inputs = [["img_hash_0"], None]
+        img_table = {"img_hash_0": {"pixel_values": object()}}
+        data = {
+            "prompt_id": ["p0", "p0"],
+            "dp_local_traj_idx": [0, 0],
+            "tokens": [[1, 2, 3], [4, 5]],
+            "loss_masks": [[1, 1], [1]],
+            "rollout_log_probs": [[-0.5, -0.3], [-0.2]],
+            "rollout_weight_versions": [[0, 0], [0]],
+            "token_rewards": [[0.0, 0.5], [0.5]],
+            "total_lengths": [3, 2],
+            "response_lengths": [2, 1],
+            "rewards": [0.5, 0.5],
+            "metadata": [{"src": "a"}, {"src": "a"}],
+            "ds_indices": [0, 0],
+            "multimodal_train_inputs": mm_inputs,
+            "image_table": img_table,
+        }
+        result = self._get_result(data)
+
+        self.assertEqual(result["dp_local_traj_idx"], [0, 0])
+        self.assertEqual(result["tokens"], [[1, 2, 3], [4, 5]])
+        self.assertEqual(result["metadata"], [{"src": "a"}, {"src": "a"}])
+        self.assertEqual(result["ds_indices"], [0, 0])
+        self.assertIs(result["multimodal_train_inputs"], mm_inputs)
+        self.assertIs(result["image_table"], img_table)
+        self.assertEqual(result["segment_tokens"], [])
+        self.assertEqual(result["triplet_tokens"], [])
+
+    def test_roundtrip_put_and_get_dp_shard(self):
+        traj = Trajectory(
+            trajectory_id="t0",
+            prompt_id="p0",
+            tokens=[10, 11, 12, 13],
+            loss_masks=[1, 1],
+            rollout_log_probs=[-0.1, -0.2],
+            rollout_weight_versions=[1, 1],
+            token_rewards=[0.0, 1.0],
+            reward=1.0,
+            segments=[
+                Segment(token_start=0, token_end=4, logprob_start=0, logprob_end=2, trainable=True),
+            ],
+            ds_index=2,
+            metadata={"k": "v"},
+        )
+        group = TrajectoryGroup(prompt_id="p0", trajectories=[traj])
+
+        with patch("coda.data_factory.data_processor.torch", _torch_mod), \
+             patch("coda.data_factory.data_processor.ray") as mock_ray:
+            stored = {}
+            mock_ray.put.side_effect = lambda obj: stored.setdefault("data", obj)
+            mock_ray.get.side_effect = lambda obj: obj
+
+            boxes = put_dp_shards_to_ray([[group]], dp_size=1)
+            result = get_dp_shard_from_ray(boxes[0])
+
+        self.assertEqual(result["prompt_id"], ["p0"])
+        self.assertEqual(result["dp_local_traj_idx"], [0])
+        self.assertEqual(result["tokens"], [[10, 11, 12, 13]])
+        self.assertEqual(result["loss_masks"], [[1, 1]])
+        self.assertEqual(result["ds_indices"], [2])
+        self.assertEqual(result["metadata"], [{"k": "v"}])
+        self.assertEqual(result["segment_tokens"], [])
+        self.assertEqual(result["triplet_tokens"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
