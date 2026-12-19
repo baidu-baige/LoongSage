@@ -6,6 +6,7 @@
 # auto-detects the role from the local node IP.
 # Example: bash examples/start_ray_cluster.sh <head-ip>
 # Nodes default to 8 GPUs; override with NUM_GPUS=4 bash examples/start_ray_cluster.sh <head-ip>
+# Ascend NPU nodes: detected automatically, --num-gpus is not passed (Ray reports NPU resources).
 
 set -e
 
@@ -19,8 +20,20 @@ RAY_PORT="6385"
 DASHBOARD_PORT=6386
 RUNTIME_ENV_AGENT_PORT=20002
 CLIENT_SERVER_PORT=10001
-# GPUs per node; override for nodes with a different GPU count, e.g. NUM_GPUS=4
-NUM_GPUS="${NUM_GPUS:-8}"
+
+# Detect Ascend NPU nodes.
+IS_NPU=0
+if command -v npu-smi >/dev/null 2>&1 || [ -e /dev/davinci0 ]; then
+    IS_NPU=1
+fi
+if [ "${IS_NPU}" = "1" ]; then
+    GPU_ARGS=""
+    echo "[Info] Ascend NPU node detected, skipping --num-gpus"
+else
+    # GPUs per node; override for nodes with a different GPU count, e.g. NUM_GPUS=4
+    NUM_GPUS="${NUM_GPUS:-8}"
+    GPU_ARGS="--num-gpus=${NUM_GPUS}"
+fi
 
 echo "=================================="
 echo "Ray Cluster Setup for CODA Training"
@@ -37,10 +50,10 @@ if [ "${MY_IP}" = "${MASTER_IP}" ]; then
     ray stop --force 2>/dev/null || true
     sleep 2
     ray start --head --port=${RAY_PORT} --dashboard-host=0.0.0.0 --dashboard-port=$DASHBOARD_PORT \
-	--runtime-env-agent-port $RUNTIME_ENV_AGENT_PORT \
+    --runtime-env-agent-port $RUNTIME_ENV_AGENT_PORT \
         --ray-client-server-port $CLIENT_SERVER_PORT \
         --disable-usage-stats \
-        --num-gpus=${NUM_GPUS} --num-cpus=100 \
+        ${GPU_ARGS} --num-cpus=100 \
         --object-store-memory=32000000000
     echo "[Master] Ray head started at ${MASTER_IP}:${RAY_PORT}"
     echo "[Master] Run the following on each Worker to join:"
@@ -60,7 +73,7 @@ else
    ray stop --force 2>/dev/null || true
    sleep 2
    ray start --address="${MASTER_IP}:${RAY_PORT}" \
-       --num-gpus=${NUM_GPUS} --num-cpus=100 \
+       ${GPU_ARGS} --num-cpus=100 \
        --object-store-memory=32000000000
    echo "[Worker] Joined Ray cluster at ${MASTER_IP}:${RAY_PORT}"
    echo "[Worker] Run 'ray status' to verify cluster"
