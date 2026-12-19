@@ -1,4 +1,5 @@
 """Unit tests for the PPO critic worker (framework parts; no GPU / Ray)."""
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -206,28 +207,24 @@ class _FakeChunk:
 
 
 class _FakeProvider:
-    hidden_size = 16
-    sequence_parallel = False
+    transformer = SimpleNamespace(hidden_size=16, sequence_parallel=False)
     share_embeddings_and_output_weights = True
 
     def __init__(self):
-        self.hooks = []
-
-    def register_pre_wrap_hook(self, hook, prepend=False):
-        self.hooks.append(hook)
+        self.pre_wrap_hooks = []
 
 
 def test_configure_provider_unties_and_appends_value_head_hook():
     provider = _FakeProvider()
-    provider.hooks.append(lambda model: model)  # stands for the HF weight-loading hook
+    provider.pre_wrap_hooks.append(lambda model: model)  # stands for the HF weight-loading hook
     worker = make_worker(make_critic_config(seed=11, critic={"value_head_init_std": 0.05}))
 
     worker._configure_provider(provider)
 
     assert provider.share_embeddings_and_output_weights is False
-    assert len(provider.hooks) == 2                     # appended after HF loading
+    assert len(provider.pre_wrap_hooks) == 2                     # appended after HF loading
     chunks = [_FakeChunk(False), _FakeChunk(True)]
-    out = provider.hooks[-1](chunks)
+    out = provider.pre_wrap_hooks[-1](chunks)
     assert out is chunks                                # hooks are chained
     assert chunks[0].output_layer == "lm_head"          # only the post_process chunk
     head = chunks[1].output_layer

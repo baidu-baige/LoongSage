@@ -31,13 +31,19 @@ from .topology import RankInfo, Role, partition_receivers
 logger = logging.getLogger(__name__)
 
 
+def _is_npu() -> bool:
+    # Both Megatron and SGLang load transfer_to_npu for the torch.cuda calls below.
+    return hasattr(torch, "npu") and torch.npu.is_available()
+
+
 def _expandable_segments_enabled() -> bool:
     """Whether this process started with expandable CUDA segments enabled.
 
     There is no torch API to read the current allocator settings back, so the
     launch environment is the only source of truth.  Parsed once at import.
     """
-    conf = os.environ.get("PYTORCH_ALLOC_CONF", "")
+    env_var = "PYTORCH_NPU_ALLOC_CONF" if _is_npu() else "PYTORCH_ALLOC_CONF"
+    conf = os.environ.get(env_var, "")
     for entry in conf.split(","):
         key, _, value = entry.partition(":")
         if key.strip() == "expandable_segments":
@@ -49,6 +55,9 @@ _EXPANDABLE_SEGMENTS = _expandable_segments_enabled()
 
 
 def _set_expandable_segments(enabled: bool) -> None:
+    if _is_npu():
+        torch.npu.memory._set_allocator_settings(f"expandable_segments:{enabled}")
+        return
     setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
     if setter is None:  # torch < 2.9 keeps it under torch.cuda.memory
         setter = torch.cuda.memory._set_allocator_settings
@@ -199,7 +208,7 @@ class TransferMeshChannel:
                 local_rank = participants.index(self.rank)
 
                 self._nccl_data_group = self._create_pg(
-                    participants, local_rank, dist.Backend("nccl"),
+                    participants, local_rank, dist.Backend("hccl" if _is_npu() else "nccl"),
                     port_offset=1, group_name="transfer_mesh_nccl_data", timeout=timeout_td,
                 )
                 self._nccl_meta_group = self._create_pg(
@@ -306,7 +315,8 @@ class TransferMeshChannel:
             meta: MetaFrame describing the bucket.
         """
         if tensor is not None:
-            ipc_handle: object = tensor.untyped_storage()._share_cuda_()
+            storage = tensor.untyped_storage()
+            ipc_handle: object = storage._share_npu_() if _is_npu() else storage._share_cuda_()
             handle_data: dict[str, object] = {
                 "ipc_handle": ipc_handle,
                 "size": tensor.numel(),
@@ -361,7 +371,8 @@ class TransferMeshChannel:
         ipc_handle = cast(tuple, handle_data["ipc_handle"])
         if ipc_handle[0] != self._local_device:
             ipc_handle = (self._local_device,) + ipc_handle[1:]
-        storage = UntypedStorage._new_shared_cuda(*ipc_handle)
+        open_storage = UntypedStorage._new_shared_npu if _is_npu() else UntypedStorage._new_shared_cuda
+        storage = open_storage(*ipc_handle)
         dtype = str_to_dtype(cast(str, handle_data["dtype"]))
         size = cast(int, handle_data["size"])
         tensor = torch.empty(size, dtype=dtype, device=self._local_device)
@@ -644,7 +655,7 @@ def _get_physical_gpu_id() -> int:
     Falls back to torch.cuda.current_device() when the variable is unset, cannot be
     parsed, or does not cover the local device index.
     """
-    cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    cuda_visible = os.environ.get("ASCEND_RT_VISIBLE_DEVICES" if _is_npu() else "CUDA_VISIBLE_DEVICES", "")
     if cuda_visible:
         try:
             # CUDA_VISIBLE_DEVICES may be "0,1,2" or just "3"
