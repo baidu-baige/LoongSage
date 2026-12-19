@@ -154,6 +154,7 @@ class RolloutSampler:
         self.data_filter = DataFilter(config.rollout.filter)
         self.timeout = config.rollout.sampler.timeout
         self.metrics = {}
+        self._metrics_lock = threading.Lock()
         self.is_fully_async = config.fully_async.enable
 
         if self.is_fully_async:
@@ -165,6 +166,8 @@ class RolloutSampler:
             self._run_gate.set()  # initially not paused
             self._cleanup_done = threading.Event()
             self._cleanup_done.set()  # initially "done" (no cleanup pending)
+            self._collector_idle = threading.Event()
+            self._collector_idle.set()  # initially idle until collector thread starts
 
             self.step = 0
 
@@ -258,18 +261,19 @@ class RolloutSampler:
 
     def _flush_rollout_metrics(self) -> None:
         """Report accumulated rollout metrics for the current step (fully async only)."""
-        metrics = {'rollout/pipeline_buf_size': self.pipeline_buf.qsize,
-                   'rollout/filter_drop': self._dropped_count}
-        self._dropped_count = 0
-        if self._this_step_traj:
-            metrics['rollout/partial_ratio'] = self.calculate_partial_ratio(self._this_step_traj)
-            metrics['rollout/partial_span_max'] = self.calculate_max_partial_span(self._this_step_traj)
-            self._this_step_traj = []
+        with self._metrics_lock:
+            metrics = {'rollout/pipeline_buf_size': self.pipeline_buf.qsize,
+                       'rollout/filter_drop': self._dropped_count}
+            self._dropped_count = 0
+            if self._this_step_traj:
+                metrics['rollout/partial_ratio'] = self.calculate_partial_ratio(self._this_step_traj)
+                metrics['rollout/partial_span_max'] = self.calculate_max_partial_span(self._this_step_traj)
+                self._this_step_traj = []
 
-        if self.metrics.get(self.step):
-            rollout_metrics = {k: v for k, v in self.metrics[self.step].items()
-                               if k.startswith(_TRACKED_PREFIXES)}
-            metrics.update(rollout_metrics)
+            if self.metrics.get(self.step):
+                rollout_metrics = {k: v for k, v in self.metrics[self.step].items()
+                                   if k.startswith(_TRACKED_PREFIXES)}
+                metrics.update(rollout_metrics)
 
         if metrics:
             logger.info("[step %d] rollout metrics: %s", self.step, metrics)
@@ -287,6 +291,7 @@ class RolloutSampler:
     def resume(self) -> None:
         """Resume rollout loop. Advances step (new weight version)."""
         self.step += 1
+        self._collector_idle.clear()
         self._run_gate.set()
 
     def stop(self) -> None:
@@ -299,6 +304,7 @@ class RolloutSampler:
         self._fatal_error = exc
         self._stopped = True
         self._run_gate.set()
+        self._collector_idle.set()
         self._cleanup_done.set()
 
     def _check_error(self) -> None:
@@ -318,6 +324,12 @@ class RolloutSampler:
         logger.info("[fully_async] _collect_groups_loop started")
         try:
             while not self._stopped:
+                if self.is_paused():
+                    self._collector_idle.set()
+                    if not self.wait_if_paused():
+                        break
+                    continue
+
                 group = self.traj_queue.wait_for_group(timeout=0.9, will_collect=self._strategy.will_collect)
                 if group is None:
                     continue
@@ -327,7 +339,8 @@ class RolloutSampler:
                 # Pre-process (filter, metrics)
                 group = self._pre_process(group, self.step)
                 if group is None:
-                    self._dropped_count += 1
+                    with self._metrics_lock:
+                        self._dropped_count += 1
                     self._strategy.on_collected(prompt_id)
                     continue
 
@@ -337,6 +350,8 @@ class RolloutSampler:
                     break
         except Exception as e:
             self._set_fatal_error(e)
+        finally:
+            self._collector_idle.set()
 
     async def rollout_loop(self) -> None:
         """Continuously generate trajectories; complete groups are collected by _collect_groups_loop.
@@ -350,11 +365,14 @@ class RolloutSampler:
         logger.info("[fully_async] rollout_loop started at step=%d", self.step)
 
         # Start the collector thread
+        self._collector_idle.clear()
         self._collector_thread.start()
 
         try:
             while not self._stopped:
                 if self.is_paused():
+                    if self._collector_thread.is_alive():
+                        await asyncio.to_thread(self._collector_idle.wait)
                     await self._cleanup(running_tasks, self.step, wait=not self.config.rollout.partial)
                     running_tasks = set()
                     self._strategy.on_reset()
@@ -434,32 +452,33 @@ class RolloutSampler:
         if any(t.status == TrajectoryStatus.FAILED for t in traj_group.trajectories):
             return
 
-        # Initialize metrics for this step (and free memory from previous steps).
-        # Raw accumulators live at the top level; "per_ds" holds one bucket per source.
-        if step not in self.metrics:
-            self.metrics = {step: {**_ds_bucket(), "per_ds": {}}}
-        metrics = self.metrics[step]
+        with self._metrics_lock:
+            # Initialize metrics for this step (and free memory from previous steps).
+            # Raw accumulators live at the top level; "per_ds" holds one bucket per source.
+            if step not in self.metrics:
+                self.metrics = {step: {**_ds_bucket(), "per_ds": {}}}
+            metrics = self.metrics[step]
 
-        _accumulate_ds_metrics(metrics, traj_group, self.config.data_sources)
+            _accumulate_ds_metrics(metrics, traj_group, self.config.data_sources)
 
-        # Summary keys are recomputed from the accumulators on every group.
-        metrics.update(_summary_metrics(metrics, "rollout/"))
-        n = len(metrics["rewards"])
-        if n > 0:
-            metrics["rollout/prompt_length_mean"] = sum(metrics["prompt_length"]) / n
-            metrics["rollout/prompt_length_max"]  = max(metrics["prompt_length"])
-            metrics["rollout/prompt_length_min"]  = min(metrics["prompt_length"])
-        metrics["rollout/completed_count"] = n
+            # Summary keys are recomputed from the accumulators on every group.
+            metrics.update(_summary_metrics(metrics, "rollout/"))
+            n = len(metrics["rewards"])
+            if n > 0:
+                metrics["rollout/prompt_length_mean"] = sum(metrics["prompt_length"]) / n
+                metrics["rollout/prompt_length_max"]  = max(metrics["prompt_length"])
+                metrics["rollout/prompt_length_min"]  = min(metrics["prompt_length"])
+            metrics["rollout/completed_count"] = n
 
-        # Per-data-source breakdown; with a single source it only duplicates rollout/*.
-        if len(self.config.data_sources) > 1 and traj_group.trajectories:
-            # Every trajectory of a prompt group shares one data source, so the whole
-            # group folds into a single bucket.
-            per_ds = metrics["per_ds"]
-            bucket = per_ds.setdefault(traj_group.trajectories[0].ds_index, _ds_bucket())
-            _accumulate_ds_metrics(bucket, traj_group, self.config.data_sources)
-            for ds_index, ds_bucket in sorted(per_ds.items()):
-                metrics.update(_summary_metrics(ds_bucket, f"rollout_per_ds/ds{ds_index}_"))
+            # Per-data-source breakdown; with a single source it only duplicates rollout/*.
+            if len(self.config.data_sources) > 1 and traj_group.trajectories:
+                # Every trajectory of a prompt group shares one data source, so the whole
+                # group folds into a single bucket.
+                per_ds = metrics["per_ds"]
+                bucket = per_ds.setdefault(traj_group.trajectories[0].ds_index, _ds_bucket())
+                _accumulate_ds_metrics(bucket, traj_group, self.config.data_sources)
+                for ds_index, ds_bucket in sorted(per_ds.items()):
+                    metrics.update(_summary_metrics(ds_bucket, f"rollout_per_ds/ds{ds_index}_"))
 
     async def dynamic_rollout(
         self,

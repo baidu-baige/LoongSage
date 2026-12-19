@@ -98,8 +98,8 @@ class Trainer:
             ds = RolloutDataSourceWithBuffer(ds_cfg, self.config, ds_index=ds_index)
             self.datasources.append(ds)
 
-        # SFT tokenizes dataset conversations itself; AgentFlow would start the router.
-        agent_flow = None if self.is_sft else AgentFlow(self.config)
+        # Neither train-only nor SFT runs inference; AgentFlow would start the router.
+        agent_flow = None if Mode(self.config.run_mode) in (Mode.TRAIN_ONLY, Mode.SFT) else AgentFlow(self.config)
 
         self.train_manager = TrainManager(self.config, self.scheduler)
         ray.get(self.train_manager.async_init())
@@ -324,46 +324,47 @@ class Trainer:
             target=lambda: asyncio.run(self.rollout_sampler.rollout_loop()), daemon=True)
         rollout_thread.start()
 
-        for step in range(start_step, self.config.total_steps + 1):
-            with time_marker("step", step=step):
-                with TimeMarkerAcc(step=step) as timers:
-                    with timers("rollout"):
-                        groups = await self.rollout_sampler(step)
+        try:
+            for step in range(start_step, self.config.total_steps + 1):
+                with time_marker("step", step=step):
+                    with TimeMarkerAcc(step=step) as timers:
+                        with timers("rollout"):
+                            groups = await self.rollout_sampler(step)
 
-                    with timers("process_traj"):
-                        refs = self._process_traj_for_train(
-                            groups, Mode.DEFAULT, step,
-                            current_weight_version=current_weight_version,
-                        )
+                        with timers("process_traj"):
+                            refs = self._process_traj_for_train(
+                                groups, Mode.DEFAULT, step,
+                                current_weight_version=current_weight_version,
+                            )
 
-                    if self.teacher_manager is not None:
-                        with timers("teacher"):
-                            refs = self.teacher_manager.compute_teacher(refs)
+                        if self.teacher_manager is not None:
+                            with timers("teacher"):
+                                refs = self.teacher_manager.compute_teacher(refs)
 
-                    with timers.inverse_timer("wait"), timers("train"):
-                        ray.get(self.train_manager.async_train(step, refs))
+                        with timers.inverse_timer("wait"), timers("train"):
+                            ray.get(self.train_manager.async_train(step, refs))
 
-                    with timers("pause_delay"):
-                        self.rollout_sampler.pause()
+                        with timers("pause_delay"):
+                            self.rollout_sampler.pause()
 
-                # Fraction of the step the trainer spent NOT training (waiting
-                # for / preparing rollout data, pausing) vs training.
-                wait = timers.elapsed("wait")
-                train = timers.elapsed("train")
-                if wait + train > 0:
-                    track({"perf/wait_ratio": wait / (wait + train)}, step=step)
+                    # Fraction of the step the trainer spent NOT training (waiting
+                    # for / preparing rollout data, pausing) vs training.
+                    wait = timers.elapsed("wait")
+                    train = timers.elapsed("train")
+                    if wait + train > 0:
+                        track({"perf/wait_ratio": wait / (wait + train)}, step=step)
 
-                with time_marker("save_ckpt", step=step):
-                    self.save_ckpt(step)
+                    with time_marker("save_ckpt", step=step):
+                        self.save_ckpt(step)
 
-                if step == self.config.total_steps:
-                    break
+                    if step == self.config.total_steps:
+                        break
 
-                current_weight_version = self._sync_weights_after_train(step, current_weight_version)
-                self.rollout_sampler.resume()
-
-        self.rollout_sampler.stop()
-        rollout_thread.join(timeout=30)
+                    current_weight_version = self._sync_weights_after_train(step, current_weight_version)
+                    self.rollout_sampler.resume()
+        finally:
+            self.rollout_sampler.stop()
+            rollout_thread.join(timeout=30)
 
     async def _sync_train_loop(self, start_step: int, current_weight_version: int) -> None:
         """Synchronous loop: rollout the whole step, then train on it."""
