@@ -47,7 +47,7 @@ SGLang 引擎在启动时用 `multimodal.enable` 作为 `enable_multimodal` 的�
 
 ## 3. 数据源（data_source / data_sources）
 
-`data_source` 定义单个数据源的默认字段，`data_sources` 是实际运行时使用的数据源列表。列表中每个元素都会继承 `data_source` 的默认值，并允许在自身内做局部覆盖，包括独立的 `sandbox` 后端。当前全异步只支持一个数据源。
+`data_source` 定义单个数据源的默认字段，`data_sources` 是实际运行时使用的数据源列表。列表中每个元素都会继承 `data_source` 的默认值，并允许在自身内做局部覆盖，包括独立的 `sandbox` 后端。全异步模式支持多数据源，为每个数据源维护独立的 `PipelineBuffer` 与滑动窗口策略。
 
 ### 3.1 dataset 子节
 
@@ -394,7 +394,7 @@ OPD（On-Policy Distillation）在 RL 流程中额外挂载若干 teacher 模型
   - `colocate: false`
   - `run_mode: default`
   - `rollout.sampler.num_oversample: 0`（额外容量由 `fully_async.stale_steps` 提供）
-- 目前 `data_sources` 只允许一个数据源。
+- 支持在 `data_sources` 中配置多个数据源：每个数据源拥有独立的 `PipelineBuffer` 与滑动窗口策略，每个 step 按各自 `num_prompts_per_step` 比例从对应缓冲区取出 group。
 - 和同步模式一样，需满足 `B × N` 能被 `trainer.mini_batch_size` 整除。其中 `B = num_prompts_per_step`、`N = num_trajectories_per_prompt`、`M = mini_batch_size`。trainer 每次取出一整个 step（`B` 个 group），因此 `M` 不必是 `N` 的整数倍。
 
 ### 11.4 Partial rollout
