@@ -5,16 +5,41 @@ communication. CUDA-dependent tests are skipped when no GPU is present.
 """
 
 import pytest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import torch
 
+from coda.transfer_mesh import channel
 from coda.transfer_mesh.channel import (
     ChannelMeta,
     Role,
     TransferMeshChannel,
     _compute_rank,
 )
+
+
+@pytest.mark.parametrize("is_npu", [False, True])
+def test_ipc_uses_device_allocator_config(monkeypatch, is_npu):
+    monkeypatch.setattr(channel, "_is_npu", lambda: is_npu)
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:True")
+    monkeypatch.delenv("PYTORCH_NPU_ALLOC_CONF", raising=False)
+    assert channel._expandable_segments_enabled() is not is_npu
+    monkeypatch.setenv("PYTORCH_ALLOC_CONF", "expandable_segments:False")
+    monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
+    assert channel._expandable_segments_enabled() is is_npu
+
+
+def test_npu_ipc_restores_allocator_on_error(monkeypatch):
+    monkeypatch.setattr(channel, "_is_npu", lambda: True)
+    monkeypatch.setattr(channel, "_EXPANDABLE_SEGMENTS", True)
+    monkeypatch.delenv("PYTORCH_NPU_ALLOC_CONF", raising=False)
+    with patch.object(torch, "npu", create=True) as npu:
+        with pytest.raises(RuntimeError, match="allocation failed"):
+            with channel._classic_ipc_segments():
+                raise RuntimeError("allocation failed")
+        assert npu.memory._set_allocator_settings.call_args_list == [
+            call("expandable_segments:False"), call("expandable_segments:True")
+        ]
 
 
 # ── Buffer allocation via send() ─────────────────────────────────────────────
@@ -129,3 +154,116 @@ class TestChannelMetaDefaults:
     def test_rank_base_defaults_to_none(self):
         meta = ChannelMeta(master_addr="127.0.0.1", world_size=4, train_world_size=2)
         assert meta.rank_base is None
+
+
+@pytest.mark.parametrize("npu, expected", [(True, 10), (False, 2)])
+def test_physical_device(monkeypatch, npu, expected):
+    from coda.transfer_mesh.channel import _get_physical_gpu_id
+
+    monkeypatch.setattr(torch, "npu", MagicMock(is_available=lambda: npu), raising=False)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 2)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1,2,3")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "8,9,10,11")
+    assert _get_physical_gpu_id() == expected
+
+
+@pytest.mark.parametrize("npu, backend", [(True, "hccl"), (False, "nccl")])
+def test_cross_device_channel(monkeypatch, npu, backend):
+    from coda.transfer_mesh import RankInfo
+
+    monkeypatch.setattr("coda.transfer_mesh.channel._is_npu", lambda: npu)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    ch = TransferMeshChannel(master_addr="127.0.0.1", addr="127.0.0.1", gpu_id=0,
+                             world_size=2, rank=0, role=Role.SENDER, src_rank=0)
+    ch._create_pg = MagicMock()
+
+    def gather(out, sender, group):
+        out[:] = [sender, RankInfo(rank=1, gpu_id=8, ip=sender.ip, role=Role.RECEIVER)]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    ch.init_groups()
+    assert [str(c.args[2]) for c in ch._create_pg.call_args_list] == ["gloo", backend, "gloo"]
+    with patch.object(ch, "_broadcast_nccl_metadata"), patch.object(torch.cuda, "ipc_collect") as collect:
+        ch.send(None, flush=True)
+        collect.assert_called_once_with()
+
+
+@pytest.mark.parametrize("backend", ["npu", "cuda"])
+def test_colocated_ipc_bucket(monkeypatch, backend):
+    """Exercise the actual wire format using CPU storage as the IPC mapping."""
+    import pickle
+    import coda.transfer_mesh.channel as channel
+    from coda.transfer_mesh import MetaFrame, TensorSpec
+
+    monkeypatch.setattr(channel, "_is_npu", lambda: backend == "npu")
+    device = MagicMock()
+    device.current_device.side_effect = [0, 3]
+    monkeypatch.setattr(torch, "cuda", device)
+    args = dict(master_addr="127.0.0.1", addr="127.0.0.1", gpu_id=3, world_size=2, src_rank=0)
+    sender = TransferMeshChannel(**args, rank=0, role=Role.SENDER)
+    receiver = TransferMeshChannel(**args, rank=1, role=Role.RECEIVER)
+    sender._ipc_assignments = receiver._ipc_assignments = {0: [1]}
+    empty = torch.empty
+
+    def empty_on_cpu(*args, device=None, **kwargs):
+        assert device in (None, 3)
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", empty_on_cpu)
+    wire = []
+    monkeypatch.setattr(channel.dist, "send", lambda tensor, **kwargs: wire.append(tensor.clone()))
+    monkeypatch.setattr(channel.dist, "recv", lambda tensor, **kwargs: tensor.copy_(wire.pop(0)))
+
+    values = torch.arange(4096, dtype=torch.float32)
+    bucket = torch.cat([values.view(torch.uint8), torch.zeros(64, dtype=torch.uint8)])
+    export = MagicMock(return_value=(0, b"ipc", 42))
+    acquire = MagicMock(return_value=bucket.untyped_storage())
+    monkeypatch.setattr(torch.UntypedStorage, f"_share_{backend}_", export, raising=False)
+    monkeypatch.setattr(torch.UntypedStorage, f"_new_shared_{backend}", acquire, raising=False)
+    sender._buffer = bucket
+    sender._buffer_offset = values.nbytes
+    sender._pending_specs = [TensorSpec("weight", (4096,), 0, "torch.float32")]
+    sender._flush_bucket()
+    sender.send(None, flush=True)
+
+    export.assert_called_once()
+    assert len(wire) == 4 and sum(t.nbytes for t in wire) < values.nbytes
+    assert pickle.loads(wire[3].numpy().tobytes()) == {"meta": MetaFrame(is_end=True)}
+    assert pickle.loads(wire[1].numpy().tobytes())["ipc_handle"] == export.return_value
+    payload, meta = receiver._recv_ipc(0)
+    acquire.assert_called_once_with(3, b"ipc", 42)
+    assert payload.data_ptr() == bucket.data_ptr()
+    assert meta.payload_numel == values.nbytes
+    assert torch.equal(payload[:meta.payload_numel].view(torch.float32), values)
+    device.ipc_collect.assert_called()
+
+    # A final non-empty bucket is consumed before the stream terminates.
+    sender._buffer = bucket
+    sender._buffer_offset = values.nbytes
+    sender._pending_specs = meta.tensor_specs
+    wire.clear()
+    sender.send(None, flush=True)
+    (name, result), = receiver.get_iterator()
+    assert name == "weight" and torch.equal(result, values)
+    assert result.data_ptr() != payload.data_ptr()
+    device.synchronize.assert_called_once_with(3)
+    assert not wire
+
+    # The sender serializes the handle once per bucket.
+    export.reset_mock()
+    sender._send_ipc(bucket, [1, 2], meta)
+    export.assert_called_once()
+    assert len(wire) == 4 and torch.equal(wire[1], wire[3])
+
+
+@pytest.mark.parametrize("message", ["IPC mapping failed", "IPC EOF", "Closed"])
+def test_ipc_stream_errors(monkeypatch, message):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    receiver = TransferMeshChannel("127.0.0.1", "127.0.0.1", 0, 2, 1, Role.RECEIVER, 0)
+    receiver._ipc_assignments = {0: [1]}
+    monkeypatch.setattr(receiver, "_recv_ipc", MagicMock(side_effect=RuntimeError(message)))
+    if message == "IPC mapping failed":
+        with pytest.raises(RuntimeError, match=message):
+            next(receiver.get_iterator())
+    else:
+        assert list(receiver.get_iterator()) == []

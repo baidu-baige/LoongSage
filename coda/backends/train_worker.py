@@ -2,7 +2,7 @@
 import os
 from abc import ABC, abstractmethod
 import ray
-import pynvml
+import torch
 import torch.distributed as dist
 from coda.utils import http_utils
 from coda.utils import distributed_utils
@@ -22,8 +22,12 @@ class TrainWorker(ABC):
         self._set_numa_affinity()
 
     def _set_numa_affinity(self):
+        if torch.version.cuda is None:
+            return
         # pynvml
         try:
+            import pynvml
+
             pynvml.nvmlInit()
             local_rank = ray.get_gpu_ids()[0]
             handle = pynvml.nvmlDeviceGetHandleByIndex(local_rank)

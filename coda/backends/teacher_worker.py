@@ -6,8 +6,8 @@ from abc import ABC, abstractmethod
 from datetime import timedelta
 from typing import Any
 
-import pynvml
 import ray
+import torch
 import torch.distributed as dist
 from omegaconf import DictConfig
 
@@ -26,7 +26,11 @@ class TeacherWorker(ABC):
         self._set_numa_affinity()
 
     def _set_numa_affinity(self):
+        if torch.version.cuda is None:
+            return
         try:
+            import pynvml
+
             pynvml.nvmlInit()
             local_rank = ray.get_gpu_ids()[0]
             handle = pynvml.nvmlDeviceGetHandleByIndex(local_rank)

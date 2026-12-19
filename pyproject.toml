@@ -14,6 +14,10 @@ license = "Apache-2.0"
 # duplicated here; LoongSage is expected to run inside the provided image.
 dependencies = []
 
+[project.entry-points."sglang.srt.plugins"]
+loongsage = "coda.backends.sglang.plugin:register"
+loongsage_ascend = "coda.platforms.ascend.sglang:register"
+
 [project.optional-dependencies]
 # Just the test runner. Use the "ci" extra to actually import coda.
 test = [
