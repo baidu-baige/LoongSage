@@ -173,6 +173,7 @@ class TransferMeshChannel:
         all_ranks = list(range(self.world_size))
         self._gloo_group = self._create_pg(
             all_ranks, self.rank, dist.Backend("gloo"),
+            master_addr=self.master_addr,
             port_offset=0, group_name="transfer_mesh_gloo", timeout=timeout_td,
         )
 
@@ -197,13 +198,17 @@ class TransferMeshChannel:
             participants = [self.src_rank] + self._nccl_receivers
             if self.rank in participants:
                 local_rank = participants.index(self.rank)
+                rank_to_ip = {info.rank: info.ip for info in gathered}
+                src_addr = rank_to_ip[self.src_rank]
 
                 self._nccl_data_group = self._create_pg(
                     participants, local_rank, dist.Backend("nccl"),
+                    master_addr=src_addr,
                     port_offset=1, group_name="transfer_mesh_nccl_data", timeout=timeout_td,
                 )
                 self._nccl_meta_group = self._create_pg(
                     participants, local_rank, dist.Backend("gloo"),
+                    master_addr=src_addr,
                     port_offset=2, group_name="transfer_mesh_nccl_meta", timeout=timeout_td,
                 )
 
@@ -218,6 +223,7 @@ class TransferMeshChannel:
         local_rank: int,
         backend: object,
         *,
+        master_addr: str,
         port_offset: int,
         group_name: str,
         timeout: datetime.timedelta,
@@ -231,7 +237,7 @@ class TransferMeshChannel:
         PrefixStore, _new_pg_helper, _world = _get_distributed_c10d_symbols()
 
         store = dist.TCPStore(
-            self.master_addr,
+            master_addr,
             port=self.gloo_port + port_offset,
             world_size=len(participants),
             is_master=(local_rank == 0),
@@ -250,7 +256,7 @@ class TransferMeshChannel:
             )[0],
         )
         _register_process_group_ranks(
-            _world, pg, {i: participants[i] for i in range(len(participants))}
+            _world, pg, {rank: i for i, rank in enumerate(participants)}
         )
         return pg
 
@@ -276,6 +282,11 @@ class TransferMeshChannel:
 
         my_ipc_receivers = self._ipc_assignments.get(self.rank, [])
         if my_ipc_receivers:
+            if (
+                getattr(self._local_device, "type", None) == "cuda"
+                or torch.cuda.is_available()
+            ):
+                torch.cuda.synchronize(self._local_device)
             self._send_ipc(payload, my_ipc_receivers, meta)
 
         if payload is not None and self._nccl_receivers and self.rank == self.src_rank:
@@ -364,8 +375,9 @@ class TransferMeshChannel:
         storage = UntypedStorage._new_shared_cuda(*ipc_handle)
         dtype = str_to_dtype(cast(str, handle_data["dtype"]))
         size = cast(int, handle_data["size"])
-        tensor = torch.empty(size, dtype=dtype, device=self._local_device)
-        tensor.set_(storage)
+        tensor = torch.empty(0, dtype=dtype, device=self._local_device).set_(
+            storage, 0, (size,)
+        )
 
         return tensor, meta
 
@@ -394,8 +406,10 @@ class TransferMeshChannel:
 
         # Convert tensor to bytes for dtype-agnostic buffering
         tensor_bytes = tensor.numel() * tensor.element_size()
+        alignment = max(16, tensor.element_size())
+        aligned_offset = (self._buffer_offset + alignment - 1) // alignment * alignment
 
-        if self._buffer is None or tensor_bytes > self._buffer.numel() - self._buffer_offset:
+        if self._buffer is None or aligned_offset + tensor_bytes > self._buffer.numel():
             self._flush_bucket()
             alloc_bytes = max(self.buffer_size_bytes, tensor_bytes)
             # Shared with co-located receivers via _share_cuda_(); must come from
@@ -404,6 +418,9 @@ class TransferMeshChannel:
                 self._buffer = torch.empty(
                     alloc_bytes, dtype=torch.uint8, device=self._local_device
                 )
+            aligned_offset = 0
+
+        self._buffer_offset = aligned_offset
 
         # Copy tensor as raw bytes into uint8 buffer. contiguous() is a no-op if
         # already contiguous; otherwise it makes a copy so view(uint8) doesn't

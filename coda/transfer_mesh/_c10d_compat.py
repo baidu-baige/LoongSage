@@ -41,14 +41,14 @@ def _get_distributed_c10d_symbols() -> tuple[Any, Any, Any]:
 def _register_process_group_ranks(
     _world: Any,
     pg: dist.ProcessGroup,
-    ranks_map: dict[int, int],
+    global_to_local_ranks: dict[int, int],
 ) -> None:
     """Write rank mapping into _world.pg_group_ranks.
 
     Args:
         _world: The _world singleton from distributed_c10d.
         pg: The process group to register.
-        ranks_map: Mapping of {local_rank: global_rank}.
+        global_to_local_ranks: Mapping of {global_rank: local_rank}.
 
     Raises:
         RuntimeError: if _world.pg_group_ranks does not exist or is not a dict.
@@ -64,4 +64,4 @@ def _register_process_group_ranks(
             f"torch.distributed._world.pg_group_ranks is not a dict "
             f"(got {type(store).__name__}, torch=={torch.__version__})."
         )
-    store[pg] = ranks_map
+    store[pg] = global_to_local_ranks
