@@ -1,3 +1,4 @@
+# Built by examples/build-sglang-npu.sh (sglang v1.0.0 npu.Dockerfile + 910B patch).
 FROM loongsage/sglang:v1.0.0-cann9.1.0-a2-amd64
 
 WORKDIR /sgl-workspace
