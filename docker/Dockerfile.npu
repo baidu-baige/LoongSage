@@ -11,6 +11,9 @@ RUN pip install ray[default]==2.55.1 hydra-core==1.3.8 omegaconf==2.3.1
 RUN pip install mlflow-skinny==3.16.0 wandb==0.28.0
 RUN pip install mini-swe-agent==2.4.5 litellm==1.80.0
 RUN pip install transformers==5.23.0
+# Fused GDN forward and backward on Ascend 910B.
+RUN pip install flash-linear-attention-npu-a2==26.11.0 \
+    --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi/
 
 # The NVRx 0.6.0 wheels require glibc 2.39. Build without the CUDA profiler.
 RUN STRAGGLER_DET_SKIP_CUPTI_EXT_BUILD=1 pip install \

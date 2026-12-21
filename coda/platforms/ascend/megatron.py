@@ -41,8 +41,8 @@ def setup_worker(config):
     torch.npu.set_device(0)
     model = config.megatron.model
     if model.context_parallel_size != 1:
-        raise ValueError("The Ascend GDN fallback requires CP1")
-    install_gdn_fallback()
+        raise ValueError("Ascend GDN requires CP1")
+    install_gdn_kernels()
 
     # transfer_to_npu makes grad.is_cuda true. Keep MCore's dense embedding
     # backward instead of compiling the CUDA Triton token sort on Ascend.
@@ -65,20 +65,53 @@ def install_pipeline_p2p():
     p2p_communication._batched_p2p_ops = exchange
 
 
-def install_gdn_fallback():
-    """Bind MegatronAdaptor's CP1 PyTorch kernels at MCore 0.21's import sites."""
+def install_gdn_kernels():
+    """Bind AscendC GDN and MegatronAdaptor's convolution and L2 norm."""
+    from fla_npu.ops import ascendc
     from megatron.core.ssm.gated_delta_net import common, gdn
     from megatron_adaptor.patches.megatron import gdn_packed_seq as fallback
+
+    class AscendGDN(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, q, k, v, g, beta, cu_seqlens):
+            ctx.params = dict(layout="BSND", scale=k.size(-1) ** -0.5)
+            if cu_seqlens is not None:
+                # AscendC expects flat (sequence, local chunk) pairs on the host.
+                offsets = cu_seqlens.tolist()
+                indices = []
+                for seq, (start, end) in enumerate(zip(offsets, offsets[1:])):
+                    for chunk in range((end - start + 63) // 64):
+                        indices.extend((seq, chunk))
+                ctx.params.update(cu_seqlens=offsets, chunk_indices=indices)
+
+            out, _, g_cumsum, A, *_ = ascendc.chunk_gated_delta_rule_fwd(q, k, v, g, beta, **ctx.params)
+            ctx.save_for_backward(q, k, v, g_cumsum, beta, A)
+            return out
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            dq, dk, dv, dbeta, dg, *_ = ascendc.chunk_gated_delta_rule_bwd(
+                *ctx.saved_tensors, grad_output.contiguous(), **ctx.params
+            )
+            return dq, dk, dv, dg, dbeta, None
 
     def conv(*args, cp_context=None, **kwargs):
         if cp_context is not None:
             raise NotImplementedError("Ascend GDN requires CP1")
         return fallback._npu_causal_conv1d(*args, **kwargs)
 
-    def delta(q, k, v, cp_context=None, **kwargs):
+    def delta(q, k, v, g, beta, *, cu_seqlens=None, cp_context=None, **kwargs):
         if cp_context is not None:
             raise NotImplementedError("Ascend GDN requires CP1")
-        return fallback._npu_chunk_gated_delta_rule(q, k, v, **kwargs)
+        # A2 fused backward requires BF16, 128-wide heads and MCore's training defaults.
+        if (
+            q.dtype != torch.bfloat16 or k.size(-1) != 128 or v.size(-1) != 128
+            or kwargs.get("initial_state") is not None or kwargs.get("output_final_state")
+            or kwargs.get("use_qk_l2norm_in_kernel") or kwargs.get("head_first")
+            or kwargs.get("scale") is not None or kwargs.get("chunk_size", 64) != 64
+        ):
+            return fallback._npu_chunk_gated_delta_rule(q, k, v, g, beta, cu_seqlens=cu_seqlens, **kwargs)
+        return AscendGDN.apply(q, k, v, g, beta, cu_seqlens), None
 
     # MCore caches the FLA imports before the adaptor registers its replacements.
     # Install all three implementations before enabling the constructor guard.

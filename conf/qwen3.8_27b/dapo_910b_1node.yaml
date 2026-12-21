@@ -26,20 +26,23 @@ data_source:
     label_key: reward_model
   reward:
     name: dapo_math
-    overlong_penalty_length: 2048
+    overlong_penalty_length: 0
   num_prompts_per_step: 16
   num_trajectories_per_prompt: 8
   max_response_len_per_trajectory: 10240
 
 rollout:
   num_gpus_per_node: 16
+  env_vars:
+    # On 910B, use AIV only for rollout. Enabling it for training can cause HCCL timeouts.
+    HCCL_OP_EXPANSION_MODE: AIV
   sglang_args:
     mem_fraction_static: 0.65
     disable_cuda_graph: false
   sglang_replicas:
     regular:
       num_nodes: 1
-      num_gpus_per_replica: 4
+      num_gpus_per_replica: 8
 
 agentflow:
   dump_trajectory_path: "log/trajectories"
