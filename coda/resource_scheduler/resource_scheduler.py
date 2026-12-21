@@ -38,14 +38,14 @@ def _ip_sort_key(ip: str):
     return (1, (), ip)
 
 
-@ray.remote(num_gpus=1)
+@ray.remote
 class Probe:
     """Actor to get IP and GPU ID of a bundle in a Ray placement group."""
 
-    def get_ip_and_gpu_id(self):
+    def get_ip_and_gpu_id(self, resource="GPU"):
         """Get IP address and GPU ID of current ray node and bundle"""
         ip = ray.util.get_node_ip_address()
-        gpu_ids = ray.get_gpu_ids()
+        gpu_ids = ray.get_runtime_context().get_accelerator_ids().get(resource, [])
         return ip, gpu_ids
 
     def get_free_port(self, port_num: int = 1, min_port: int = 15000, max_port: int = 50000, max_tries: int = 100):
@@ -109,6 +109,11 @@ class ResourceScheduler:
 
         trainer_config = config.trainer
         rollout_config = config.rollout
+        # Use total capacity, since other jobs may temporarily occupy every device.
+        resources = ray.cluster_resources()
+        if "GPU" in resources and "NPU" in resources:
+            raise ValueError("Mixed GPU and NPU Ray clusters are not supported")
+        self.accelerator = "NPU" if "NPU" in resources else "GPU"
 
         # SFT runs no inference engines, so it only needs the trainer GPUs.
         if self.colocate or config.run_mode == "sft":
@@ -124,6 +129,11 @@ class ResourceScheduler:
 
         self.create_placement_group(num_gpus)
 
+    def _accelerator_options(self, count):
+        # Ray reserves CPU and GPU keys for dedicated actor options.
+        if self.accelerator == "GPU":
+            return {"num_gpus": count}
+        return {"resources": {self.accelerator: count}}
 
     MAX_PROBE_RETRIES = 3
 
@@ -135,12 +145,13 @@ class ResourceScheduler:
         last_exception = None
         for attempt in range(1, self.MAX_PROBE_RETRIES + 1):
             probe = Probe.options(
+                **self._accelerator_options(1),
                 scheduling_strategy=PlacementGroupSchedulingStrategy(
                     placement_group=pg, placement_group_bundle_index=bundle_idx
                 )
             ).remote()
             try:
-                ip, gpu_ids = ray.get(probe.get_ip_and_gpu_id.remote())
+                ip, gpu_ids = ray.get(probe.get_ip_and_gpu_id.remote(self.accelerator))
                 return ip, int(gpu_ids[0]) if gpu_ids else -1
             except Exception as e:
                 last_exception = e
@@ -192,7 +203,7 @@ class ResourceScheduler:
             try:
                 probe = Probe.options(
                     num_cpus=0.1,
-                    num_gpus=0.1,
+                    **self._accelerator_options(0.1),
                     scheduling_strategy=PlacementGroupSchedulingStrategy(
                         placement_group=pg,
                         placement_group_bundle_index=p_idx
@@ -209,8 +220,8 @@ class ResourceScheduler:
                     raise RuntimeError(
                         f"get_free_port timed out after 60s on bundle {bundle_idx} "
                         f"(pg_bundle_index={p_idx}). Probe actor may be pending due to "
-                        f"insufficient resources (Probe requests num_gpus=0.1, "
-                        f"but the bundle GPU may already be fully occupied by scheduled workers)."
+                        f"insufficient resources (Probe requests 0.1 {self.accelerator}, "
+                        f"but the bundle accelerator may already be fully occupied by scheduled workers)."
                     )
                 ports = ray.get(ready[0])
                 if not ports:
@@ -241,7 +252,7 @@ class ResourceScheduler:
         """
         Create a Ray placement group with the specified number of bundles.
         """
-        new_pg = placement_group([{"CPU": 1, "GPU": 1} for _ in range(num_bundles)], strategy="PACK")
+        new_pg = placement_group([{"CPU": 1, self.accelerator: 1} for _ in range(num_bundles)], strategy="PACK")
         # waiting for all bundles are ready
         ray.get(new_pg.ready())
         # 1. get bundle ip and gpu id
@@ -313,7 +324,7 @@ class ResourceScheduler:
             # but ray require it to schedule, so we apply a small value instead.
             scheduling_strategy=scheduling_strategy,
             num_cpus=0.1,
-            num_gpus=0.1,
+            **self._accelerator_options(0.1),
         )
 
         return prepared_actor, bundle_index
