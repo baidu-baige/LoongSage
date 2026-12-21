@@ -7,10 +7,12 @@ import os
 
 import pytest
 
-from coda.agentflow.tokenizer_manager import ThreadedTokenizerManager
+from coda.agentflow.tokenizer_manager import DEFAULT_THINK_TAGS, ThreadedTokenizerManager
 from coda.controller.sft_sampler import decode_trainable_tokens
 from tests.ut.agentflow.fake_tokenizers import (
     FakeDeepSeekV4Tokenizer,
+    FakeDeepSeekV41Tokenizer,
+    FakeQwen3Tokenizer,
     FakeQwenNoPrefillTokenizer,
     FakeQwenThinkingOffTokenizer,
     FakeQwenTokenizer,
@@ -244,6 +246,147 @@ def test_newline_after_closing_token_is_trained():
 
 
 # ---------------------------------------------------------------------------
+# Qwen3.6: the empty think block's two newlines merge into one token
+# ---------------------------------------------------------------------------
+
+EMPTY_USER = [{"role": "user", "content": ""}]
+THINKING_ON = {"enable_thinking": True}
+THINKING_OFF = {"enable_thinking": False}
+# The default think-close tag, referenced rather than spelled out: writing the tag
+# literally here is brittle under tooling that escapes angle-bracketed tags.
+THINK_END = DEFAULT_THINK_TAGS[1]
+
+
+def _merged_newline_qwen(
+    separator: str, *, distinct_thinking_off_prompt: bool = True, preamble: str = ""
+) -> FakeQwenTokenizer:
+    """Qwen3.6-like: every ``"\\n"`` is ``separator``, and adjacent ones merge into one token.
+
+    The generation prompt pre-fills ``"<think>" + separator``; a reply without reasoning
+    renders ``"<think>" + separator * 2 + "</think>" + separator * 2``, whose two adjacent
+    separators are one token.  The default prompt is a string prefix of that render but not a
+    token prefix, which is the bug Qwen3.6 hit.  With ``distinct_thinking_off_prompt=False``
+    both modes render the same generation prompt, as a template that ignores the flag does.
+    """
+
+    class _MergedNewlineQwen(FakeQwenTokenizer):
+        special_tokens = ("<|im_start|>", IM_END, "<think>", "</think>", separator * 2)
+
+        def render(self, messages, tools, add_generation_prompt, **kwargs) -> str:
+            text = super().render(messages, tools, add_generation_prompt, **kwargs)
+            if kwargs.get("enable_thinking"):
+                text = preamble + text
+            if add_generation_prompt and kwargs.get("enable_thinking") is False and distinct_thinking_off_prompt:
+                text = text.removesuffix(self.gen_prompt_suffix) + FakeQwenThinkingOffTokenizer.gen_prompt_suffix
+            return text.replace("\n\n", separator * 2).replace("\n", separator)
+
+    return _MergedNewlineQwen()
+
+
+@pytest.mark.parametrize("separator", ["\n", "|"])
+def test_direct_reply_uses_the_thinking_off_prompt(separator):
+    """A direct reply uses the thinking-off prompt, including its mode-specific preamble."""
+    tokenizer = _merged_newline_qwen(separator, preamble="effort: high\n")
+    messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    ids, mask = _manager(tokenizer, THINKING_ON).tokenize(messages)
+
+    reply = tokenizer.encode("a" + IM_END + separator)
+    assert ids == tokenizer.apply_chat_template(messages, tokenize=True, **THINKING_OFF)
+    assert decode_trainable_tokens(tokenizer, ids, mask) == ["a" + IM_END + separator]
+    # The empty think block is prompt, not supervision: only the answer is trained.
+    assert mask == [0] * (len(ids) - len(reply)) + [1] * len(reply)
+
+
+@pytest.mark.parametrize("separator", ["\n", "|"])
+@pytest.mark.parametrize("direct_first", [True, False], ids=["direct-then-reasoning", "reasoning-then-direct"])
+def test_mixed_direct_and_reasoning_replies_share_one_context(separator, direct_first):
+    """Each reply is tokenized against its own generation prompt, and both prompts stay untrained."""
+    tokenizer = _merged_newline_qwen(separator)
+    direct = {"role": "assistant", "content": "a1"}
+    reasoning = {"role": "assistant", "content": "a2", "reasoning_content": "r2"}
+    first, second = (direct, reasoning) if direct_first else (reasoning, direct)
+    messages = [
+        {"role": "system", "content": "be nice"},
+        {"role": "user", "content": "q1"},
+        first,
+        {"role": "user", "content": "q2"},
+        second,
+    ]
+    ids, mask = _manager(tokenizer, THINKING_ON).tokenize(messages)
+
+    first_mode, second_mode = (THINKING_OFF, THINKING_ON) if direct_first else (THINKING_ON, THINKING_OFF)
+    context = tokenizer.apply_chat_template(messages[:2], add_generation_prompt=True, **first_mode)
+    continuation = tokenizer.apply_chat_template(messages[3:4], add_generation_prompt=True, **second_mode)
+    turn_end = IM_END + separator
+    direct_span = "a1" + turn_end
+    reasoning_span = "r2" + separator + THINK_END + separator * 2 + "a2" + turn_end
+    expected = [direct_span, reasoning_span] if direct_first else [reasoning_span, direct_span]
+    first_ids, second_ids = map(tokenizer.encode, expected)
+    assert ids == context + first_ids + continuation + second_ids
+    assert mask == (
+        [0] * len(context) + [1] * len(first_ids) + [0] * len(continuation) + [1] * len(second_ids)
+    )
+    assert decode_trainable_tokens(tokenizer, ids, mask) == expected
+
+
+@pytest.mark.parametrize("kwargs", [{}, THINKING_OFF])
+def test_no_thinking_override_reuses_configured_prefix(kwargs):
+    manager = _manager(_merged_newline_qwen("\n"), kwargs)
+    assert manager.non_assistant_prefix_no_thinking is manager.non_assistant_prefix
+    assert manager.assistant_prefix_no_thinking is manager.assistant_prefix
+
+
+@pytest.mark.parametrize("tokenizer", [FakeQwen3Tokenizer(), _merged_newline_qwen("\n")])
+def test_whitespace_reasoning_uses_no_thinking_prefix(tokenizer):
+    reply = {"role": "assistant", "content": "a"}
+    messages = [*EMPTY_USER, dict(reply, reasoning_content=" \t")]
+    ids, mask = _manager(tokenizer, THINKING_ON).tokenize(messages)
+    assert messages[-1]["reasoning_content"] == " \t"
+    assert ids == tokenizer.apply_chat_template([*EMPTY_USER, reply], **THINKING_OFF)
+    assert decode_trainable_tokens(tokenizer, ids, mask) == ["a" + TURN_END]
+
+
+def test_tool_turn_uses_its_reply_thinking_mode():
+    tokenizer = _merged_newline_qwen("\n", preamble="effort: high\n")
+    manager = _manager(tokenizer, THINKING_ON)
+    assert manager.non_assistant_prefix != manager.non_assistant_prefix_no_thinking
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "content": "call", "reasoning_content": "r"},
+        {"role": "tool", "content": "result"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    ids, mask = manager.tokenize(messages)
+    assert ids == tokenizer.apply_chat_template(messages, **THINKING_ON)
+    assert decode_trainable_tokens(tokenizer, ids, mask) == ["r\n</think>\n\ncall" + TURN_END, "answer" + TURN_END]
+
+
+def test_incompatible_prompt_still_raises():
+    tokenizer = _merged_newline_qwen("\n", distinct_thinking_off_prompt=False)
+    messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    with pytest.raises(ValueError, match="does not continue the generation prompt"):
+        _manager(tokenizer, THINKING_ON).tokenize(messages)
+
+
+class _UnprefilledReplyQwen(FakeQwenTokenizer):
+    """Renders a reply without the think block its generation prompt announces."""
+
+    def render(self, messages, tools, add_generation_prompt, **kwargs) -> str:
+        text = super().render(messages, tools, add_generation_prompt, **kwargs)
+        if add_generation_prompt and kwargs.get("enable_thinking") is False:
+            text = text.removesuffix(self.gen_prompt_suffix) + FakeQwenThinkingOffTokenizer.gen_prompt_suffix
+        if messages[-1]["role"] == "assistant" and not messages[-1].get("reasoning_content"):
+            text = text.replace(FakeQwenThinkingOffTokenizer.gen_prompt_suffix, "", 1)
+        return text
+
+
+def test_incompatible_direct_reply_still_raises():
+    manager = _manager(_UnprefilledReplyQwen(), THINKING_ON)
+    with pytest.raises(ValueError, match="does not continue the generation prompt"):
+        manager.tokenize([*EMPTY_USER, {"role": "assistant", "content": "a"}])
+
+
+# ---------------------------------------------------------------------------
 # DeepSeek-V4 official encoder layout
 # ---------------------------------------------------------------------------
 
@@ -254,6 +397,19 @@ def test_deepseek_probes_bos_and_no_generation_prompt():
     assert tokenizer.decode(manager.non_assistant_prefix) == "<｜begin▁of▁sentence｜>"
     # No generation prompt follows the empty user message: its render already ends with the header.
     assert tokenizer.decode(manager.assistant_prefix) == "<｜begin▁of▁sentence｜><｜User｜><｜Assistant｜></think>"
+
+
+@pytest.mark.parametrize("factory", [FakeDeepSeekV4Tokenizer, FakeDeepSeekV41Tokenizer])
+def test_deepseek_direct_reply_uses_chat_header(factory):
+    tokenizer = factory()
+    manager = _manager(tokenizer, THINKING_ON)
+    messages = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+
+    ids, mask = manager.tokenize(messages)
+
+    assert ids == tokenizer.apply_chat_template(messages, **THINKING_OFF)
+    assert decode_trainable_tokens(tokenizer, ids, mask) == ["a" + EOS]
+    assert manager.generation_prompt_kwargs == {"enable_thinking": True}
 
 
 def test_deepseek_chat_mode_trains_content_and_eos():
@@ -334,7 +490,7 @@ def test_real_tokenizer_trains_answers_but_not_generation_prompt():
     tokenizer = transformers.AutoTokenizer.from_pretrained(
         os.environ["CODA_SFT_REAL_TOKENIZER"], trust_remote_code=True
     )
-    manager = _manager(tokenizer)
+    manager = _manager(tokenizer, THINKING_ON)
     messages = [
         {"role": "user", "content": "What is 2+2?"},
         {"role": "assistant", "content": "4"},

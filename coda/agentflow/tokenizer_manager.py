@@ -434,6 +434,16 @@ class BaseTokenizerManager(ABC):
         )
         self.non_assistant_prefix_message, self.non_assistant_prefix = self._get_non_assistant_prefix()
         self.assistant_prefix = self._render([_EMPTY_USER], add_generation_prompt=True)
+        if self.generation_prompt_kwargs.get("enable_thinking"):
+            self.non_assistant_prefix_no_thinking = self._render(
+                [self.non_assistant_prefix_message], enable_thinking=False
+            )
+            self.assistant_prefix_no_thinking = self._render(
+                [_EMPTY_USER], add_generation_prompt=True, enable_thinking=False
+            )
+        else:
+            self.non_assistant_prefix_no_thinking = self.non_assistant_prefix
+            self.assistant_prefix_no_thinking = self.assistant_prefix
         logger.info(
             "probed from chat template: non_assistant_prefix=%r (empty %s message) assistant_prefix=%r",
             tokenizer.decode(self.non_assistant_prefix),
@@ -446,15 +456,19 @@ class BaseTokenizerManager(ABC):
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
         add_generation_prompt: bool = False,
+        enable_thinking: bool | None = None,
     ) -> list[int]:
         """Render ``messages`` to token ids in the calling thread, with ``generation_prompt_kwargs``."""
+        generation_prompt_kwargs = dict(self.generation_prompt_kwargs)
+        if enable_thinking is not None:
+            generation_prompt_kwargs["enable_thinking"] = enable_thinking
         return _ensure_token_list(
             self.tokenizer.apply_chat_template(
                 messages,
                 tools=tools,
                 add_generation_prompt=add_generation_prompt,
                 tokenize=True,
-                **self.generation_prompt_kwargs,
+                **generation_prompt_kwargs,
             )
         )
 
@@ -533,8 +547,13 @@ class BaseTokenizerManager(ABC):
         # arguments as a mapping (Qwen3.5 iterates them with ``|items``) while the data
         # stores OpenAI-style JSON strings, so a copy is normalized for rendering.
         messages = copy.deepcopy(messages)
+        per_turn_thinking = self.generation_prompt_kwargs.get("enable_thinking")
         for message in messages:
             normalize_assistant_tool_call_arguments(message)
+            if per_turn_thinking and message.get("role") == "assistant":
+                reasoning = message.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning.isspace():
+                    message["reasoning_content"] = ""
         # The prompt is the messages before the first assistant message; a conversation
         # must not start with an assistant message, so there is at least one.
         prompt_len = next(
@@ -553,8 +572,17 @@ class BaseTokenizerManager(ABC):
         input_ids: list[int] = []
         loss_mask: list[int] = []
         for index, turn in enumerate(turns):
-            if turn[0].get("role") == "assistant":
-                turn_ids = self._tokenize_assistant_message(turn[0])
+            # The prompt and its reply must use the same thinking mode, even when the
+            # template always appends the assistant header to the user message (DeepSeek).
+            is_assistant = turn[0].get("role") == "assistant"
+            reply_index = index if is_assistant else index + 1
+            enable_thinking = None
+            if per_turn_thinking and reply_index < len(turns):
+                reply = turns[reply_index][0]
+                enable_thinking = bool(reply.get("reasoning_content"))
+
+            if is_assistant:
+                turn_ids = self._tokenize_assistant_message(turn[0], enable_thinking=enable_thinking)
                 trained = 1
             else:
                 # A non-assistant turn followed by an assistant message ends with the generation prompt
@@ -562,16 +590,20 @@ class BaseTokenizerManager(ABC):
                 # without a reply (or has no assistant message at all) does not.
                 opens_reply = index + 1 < len(turns)
                 if index == 0:
-                    turn_ids = self._render(turn, tools, add_generation_prompt=opens_reply)
+                    turn_ids = self._render(
+                        turn, tools, add_generation_prompt=opens_reply, enable_thinking=enable_thinking
+                    )
                 else:
-                    turn_ids = self._tokenize_non_assistant_messages(turn, add_generation_prompt=opens_reply)
+                    turn_ids = self._tokenize_non_assistant_messages(
+                        turn, add_generation_prompt=opens_reply, enable_thinking=enable_thinking
+                    )
                 trained = 0
             input_ids += turn_ids
             loss_mask += [trained] * len(turn_ids)
         return input_ids, loss_mask
 
     def _tokenize_non_assistant_messages(
-        self, messages: list[dict[str, Any]], *, add_generation_prompt: bool
+        self, messages: list[dict[str, Any]], *, add_generation_prompt: bool, enable_thinking: bool | None
     ) -> list[int]:
         """Tokenize non-assistant messages behind ``non_assistant_prefix_message``, as an RL continuation turn.
 
@@ -583,30 +615,38 @@ class BaseTokenizerManager(ABC):
             ValueError: The messages rendered behind ``non_assistant_prefix_message`` do not start
                 with ``non_assistant_prefix``, so cutting it off would corrupt the context.
         """
-        input_ids = self._render([self.non_assistant_prefix_message, *messages], add_generation_prompt=add_generation_prompt)
-        if input_ids[: len(self.non_assistant_prefix)] != self.non_assistant_prefix:
+        prefix = self.non_assistant_prefix_no_thinking if enable_thinking is False else self.non_assistant_prefix
+        input_ids = self._render(
+            [self.non_assistant_prefix_message, *messages],
+            add_generation_prompt=add_generation_prompt,
+            enable_thinking=enable_thinking,
+        )
+        if input_ids[: len(prefix)] != prefix:
             raise ValueError(
                 f"messages {[m.get('role') for m in messages]} render as {self.tokenizer.decode(input_ids)!r}, "
-                f"which does not start with the non-assistant prefix {self.tokenizer.decode(self.non_assistant_prefix)!r}"
+                f"which does not start with the non-assistant prefix {self.tokenizer.decode(prefix)!r}"
             )
-        return input_ids[len(self.non_assistant_prefix) :]
+        return input_ids[len(prefix) :]
 
-    def _tokenize_assistant_message(self, message: dict[str, Any]) -> list[int]:
+    def _tokenize_assistant_message(
+        self, message: dict[str, Any], *, enable_thinking: bool | None
+    ) -> list[int]:
         """Tokenize one assistant message as the model generates it after the generation prompt.
 
         Raises:
             ValueError: The message rendered behind an empty user message does not start
                 with ``assistant_prefix``.
         """
-        input_ids = self._render([_EMPTY_USER, message])
-        if input_ids[: len(self.assistant_prefix)] != self.assistant_prefix:
+        prefix = self.assistant_prefix_no_thinking if enable_thinking is False else self.assistant_prefix
+        input_ids = self._render([_EMPTY_USER, message], enable_thinking=enable_thinking)
+        if input_ids[: len(prefix)] != prefix:
             raise ValueError(
                 f"assistant message renders as {self.tokenizer.decode(input_ids)!r}, which does not "
-                f"continue the generation prompt {self.tokenizer.decode(self.assistant_prefix)!r}; "
+                f"continue the generation prompt {self.tokenizer.decode(prefix)!r}; "
                 "reasoning_content must match the thinking mode in generation_prompt_kwargs: "
                 "drop it when thinking is disabled, provide it when thinking is enabled"
             )
-        return input_ids[len(self.assistant_prefix) :]
+        return input_ids[len(prefix) :]
 
     @abstractmethod
     async def apply_chat_template(
