@@ -1240,6 +1240,28 @@ class TestBufferedSaveLoad(unittest.TestCase):
         self.assertEqual(len(ds.buffer), 0)
         self.assertEqual(ds.trajectory_count, 50)
 
+    def test_load_clears_existing_buffer_before_restoring(self):
+        ds = self._ds(num_traj=2)
+        ds.buffer = [self._group("stale_pid", "stale-prompt", 2)]
+        state = {
+            "prompt_data_path": ds.dataset_config.prompt_data_path,
+            "epoch_id": 0, "step": 5,
+            "prompt_offset": 2, "prompt_index": 1, "trajectory_count": 10,
+            "unused_prompt_list": [
+                {"prompt_id": "restored_pid", "prompt": "restored-prompt",
+                 "label": {"gold": "a"}, "metadata": {"src": "test"}},
+            ],
+        }
+        self.mock_load.reset_mock()
+        self.mock_load.return_value = state
+        with patch(
+            "coda.data_factory.data_source.glob.glob",
+            return_value=["/tmp/ckpt/train_step_5/data_source/global_dataset_state_dict_ds0.pt"],
+        ):
+            ds.load(5)
+
+        self.assertEqual([g.prompt_id for g in ds.buffer], ["restored_pid"])
+
 
 if __name__ == "__main__":
     unittest.main()

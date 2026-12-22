@@ -215,6 +215,13 @@ class TestBCPPreProcess(unittest.TestCase):
     def test_declares_only_required_source_columns(self):
         self.assertEqual(bcp_pre_process.source_columns, BCP_SOURCE_COLUMNS)
 
+    def test_zero_query_id_preserved(self):
+        data = bcp_pre_process(self._raw(query_id=0), "prompt")
+        self.assertEqual(data["metadata"], {"query_id": "0"})
+        with self.assertRaises(ValueError) as ctx:
+            bcp_pre_process({"query": "", "answer": "Answer", "query_id": 0}, "prompt")
+        self.assertIn("sample 0", str(ctx.exception))
+
     def test_dataset_reads_sharded_parquet_directory(self):
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -283,6 +290,10 @@ class TestR2EGymPreProcess(unittest.TestCase):
     def test_blank_required_field_raises_value_error(self):
         with self.assertRaises(ValueError):
             self._process(docker_image="   ")
+
+    def test_none_metadata_does_not_crash(self):
+        out = self._process(metadata=None)
+        self.assertEqual(out["metadata"]["instance_id"], f"orange3@{self.RAW['commit_hash']}")
 
     def test_dataset_end_to_end_with_pre_processor(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -762,6 +773,17 @@ class TestFilterLongPrompt(unittest.TestCase):
         prompts = self._make_prompts(["exact"])   # length = 5
         self.assertEqual(len(self.ds.filter_long_prompt(prompts, max_length=5)), 1)
         self.assertEqual(len(self.ds.filter_long_prompt(prompts, max_length=4)), 0)
+
+    def test_none_prompt_does_not_crash(self):
+        from coda.agentflow.trajectory_store import Trajectory
+
+        prompts = [
+            Trajectory.model_construct(trajectory_id="t0", prompt_id="p0", prompt=None),
+            *self._make_prompts(["hi"]),
+        ]
+        result = self.ds.filter_long_prompt(prompts, max_length=10)
+        self.assertEqual(len(result), 2)
+        self.assertIsNone(result[0].prompt)
 
 
 if __name__ == "__main__":

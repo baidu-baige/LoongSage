@@ -249,7 +249,7 @@ def get_dp_shard_from_ray(rollout_data_ref: Box) -> dict[str, Any]:
     masks = data["loss_masks"]
     logps = data["rollout_log_probs"]
 
-    # Per-trajectory segment slicing → [traj][seg]
+    # Per-trajectory segment slicing → [traj][seg] (legacy unflattened shards only)
     seg_toks, seg_masks, seg_logps, seg_rwds = _unzip([
         _unzip([
             (
@@ -260,10 +260,10 @@ def get_dp_shard_from_ray(rollout_data_ref: Box) -> dict[str, Any]:
             )
             for s in segs
         ]) or ([], [], [], [])
-        for i, segs in enumerate(data["segments"])
+        for i, segs in enumerate(data.get("segments", []))
     ]) or ([], [], [], [])
 
-    # Per-trajectory triplet slicing → [traj][seg][trip]
+    # Per-trajectory triplet slicing → [traj][seg][trip] (legacy unflattened shards only)
     trip_toks, trip_masks, trip_logps, trip_rwds, trip_meta = _unzip([
         _unzip([
             _unzip([
@@ -278,7 +278,7 @@ def get_dp_shard_from_ray(rollout_data_ref: Box) -> dict[str, Any]:
             ]) or ([], [], [], [], [])
             for seg_trips in trips
         ]) or ([], [], [], [], [])
-        for i, trips in enumerate(data["triplets"])
+        for i, trips in enumerate(data.get("triplets", []))
     ]) or ([], [], [], [], [])
 
     result = {
@@ -303,6 +303,12 @@ def get_dp_shard_from_ray(rollout_data_ref: Box) -> dict[str, Any]:
         "metadata": data.get("metadata", []),
         "ds_indices": data.get("ds_indices", []),
     }
-    if "rollout_routed_experts" in data:
-        result["rollout_routed_experts"] = data["rollout_routed_experts"]
+    for optional_key in (
+        "dp_local_traj_idx",
+        "rollout_routed_experts",
+        "multimodal_train_inputs",
+        "image_table",
+    ):
+        if optional_key in data:
+            result[optional_key] = data[optional_key]
     return result
