@@ -157,10 +157,6 @@ class Trainer:
             if self.config.fully_async.stale_steps < 0:
                 raise ValueError(f"fully_async.stale_steps ({self.config.fully_async.stale_steps}) must be >= 0")
 
-            # Fully-async mode currently supports only a single data source.
-            if len(self.config.data_sources) != 1:
-                raise ValueError(f"fully_async supports only one data source, got {len(self.config.data_sources)}")
-
         partial_rollout = self.config.rollout.partial
         mask_offpolicy = self.config.rollout.mask_offpolicy_in_partial_rollout
         if mask_offpolicy and not partial_rollout:
@@ -635,13 +631,14 @@ class Trainer:
         if not save_checkpoint and not save_hf:
             logger.info("save_checkpoint and save_hf are both disabled, not saving anything.")
             return
-        pipeline_groups = []
+        pipeline_groups_by_ds: dict[int, list[TrajectoryGroup]] = {}
         if self.is_fully_async:
-            # fully_async supports only one datasource for now
-            pipeline_groups = self.rollout_sampler.snapshot_pipeline_buf()
+            for group in self.rollout_sampler.snapshot_pipeline_buf():
+                ds_idx = group.trajectories[0].ds_index
+                pipeline_groups_by_ds.setdefault(ds_idx, []).append(group)
         ray.get(self.train_manager.async_save_model(step, checkpoint=save_checkpoint, hf=save_hf))
         for ds in self.datasources:
-            ds.save(step, additional_groups=pipeline_groups)
+            ds.save(step, additional_groups=pipeline_groups_by_ds.get(ds.ds_index))
 
     def _finalize_training(self) -> None:
         """Drain queued async saves so the last save's tracker write lands on disk.
