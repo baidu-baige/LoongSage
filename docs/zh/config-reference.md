@@ -43,7 +43,7 @@ SGLang 引擎在启动时用 `multimodal.enable` 作为 `enable_multimodal` 的�
 | --- | --- | --- | --- |
 | `fully_async.enable` | `false` | 是否启用全异步流水线（rollout 与 trainer 分离 GPU）。 | 需同时 `colocate: false`、`run_mode: default`、`rollout.sampler.num_oversample: 0`。 |
 | `fully_async.sliding_window` | `no-window` | prompt group 派发与收集策略。可选 `no-window` / `window-gated` / `windowed-fifo`。 | 语义见 fully-async-mode 文档「滑动窗口策略」一节。 |
-| `fully_async.stale_steps` | `0` | 以训练 step 为单位的额外流水线容量：`capacity = int(B × (1 + stale_steps))`，其中 `B = num_prompts_per_step`。 | `>= 0`，可取小数；越大越离策略，建议配合 IS correction / M2PO / OPSM 使用。 |
+| `fully_async.stale_steps` | `0` | 跨度上限（权重版本数）：每条轨迹从首个 token 到被训练，最多相隔 `stale_steps` 个版本；同时决定流水线容量 `capacity = B × (1 + stale_steps)`，其中 `B = num_prompts_per_step`。 | <font color="red">**必须是 `>= 0` 的整数**</font>；越大越离策略，建议配合 IS correction / M2PO / OPSM 使用。 |
 
 ## 3. 数据源（data_source / data_sources）
 

@@ -271,6 +271,31 @@ class TestTrainerValidateConfig:
         assert trainer.config.rollout.partial is True
         assert trainer.config.rollout.mask_offpolicy_in_partial_rollout is True
 
+    @pytest.mark.parametrize("stale_steps", [0.5, 1.5])
+    def test_fully_async_rejects_fractional_stale_steps(self, stale_steps):
+        """stale_steps bounds a whole-number version difference; fractions must fail early."""
+        config = make_minimal_config(
+            fully_async={"enable": True, "stale_steps": stale_steps},
+        )
+        with pytest.raises(ValueError, match="must be an integer"):
+            self._trainer(config)._validate_config()
+
+    @pytest.mark.parametrize("stale_steps", [-1, -0.5])
+    def test_fully_async_rejects_negative_stale_steps(self, stale_steps):
+        """A negative bound would admit nothing; it must fail at startup, not time out later."""
+        config = make_minimal_config(
+            fully_async={"enable": True, "stale_steps": stale_steps},
+        )
+        with pytest.raises(ValueError, match="must be >= 0"):
+            self._trainer(config)._validate_config()
+
+    @pytest.mark.parametrize("stale_steps", [0, 2, 1.0])
+    def test_fully_async_accepts_integral_stale_steps(self, stale_steps):
+        config = make_minimal_config(
+            fully_async={"enable": True, "stale_steps": stale_steps},
+        )
+        self._trainer(config)._validate_config()
+
     def test_total_trajectories_must_divide_mini_batch_size(self):
         """8 trajectories with mini_batch_size=3 leaves a partial mini-batch."""
         config = make_minimal_config(trainer={"mini_batch_size": 3})
