@@ -115,8 +115,9 @@ class AgentFlow:
         self.mask_offpolicy_in_partial_rollout = self.config.rollout.mask_offpolicy_in_partial_rollout
         self.trajectory_store = TrajectoryStore()
         # ds_sandbox_clients: one shared sandbox client per data source.
-        # _sandbox_ids / _sandbox_contexts: per-trajectory sandbox id and its
-        # prepare_sandbox result, kept so partial resume reuses the same sandbox.
+        # _sandbox_ids / _sandbox_contexts / _sandbox_ds_indices: per-trajectory sandbox id,
+        # its prepare_sandbox result and owning data source, kept so partial resume reuses
+        # the same sandbox and release works after the trajectory has left the store.
         self.ds_sandbox_clients: dict[int, SandboxClient | None] = {}
         self._sandbox_ids: dict[str, str] = {}
         self._sandbox_contexts: dict[str, dict[str, Any]] = {}
@@ -668,8 +669,6 @@ class AgentFlow:
             return
         try:
             # A trajectory's data source owns the client that created its sandbox.
-            if ds_index is None:
-                ds_index = self.trajectory_store.trajectory_data[trajectory_id][-1].ds_index
             await asyncio.to_thread(self.ds_sandbox_clients[ds_index].delete, sandbox_id)
         except Exception as exc:
             logger.warning("[%s] Failed to delete sandbox %s: %s", trajectory_id, sandbox_id, exc)
