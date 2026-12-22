@@ -1804,3 +1804,39 @@ def test_build_turn_input_mainline_resumes_after_subagent_placeholder() -> None:
     assert ctx.start_new_segment is False
     assert ctx.target_segment_id == 0
     assert ctx.is_subagent_placeholder is False
+
+
+def test_build_turn_input_subagent_fork_does_not_overwrite_or_inherit_request_tools() -> None:
+    """collab_spawn must neither overwrite mainline request_tools nor inherit them when omitted."""
+    parser = make_prefix_parser()
+    mainline_tools = [{"type": "function", "function": {"name": "main_tool"}}]
+    subagent_tools = [{"type": "function", "function": {"name": "sub_tool"}}]
+    trajectory = Trajectory(
+        trajectory_id="traj-subagent-tools",
+        prompt_id="prompt-0",
+        tokens=[1, 2, 3],
+        active_segment_id=0,
+        chat_completions={0: [{"role": "user", "content": "mainline history"}]},
+        metadata={"request_tools": copy.deepcopy(mainline_tools)},
+        segments=[Segment(token_start=0, token_end=3, logprob_start=0, logprob_end=1,
+                           triplets=[Triplet(token_start=0, token_end=3, logprob_start=0, logprob_end=1)],
+                           segment_id=0, origin="root", depth=0)],
+    )
+
+    ctx_with_tools = asyncio.run(parser.build_turn_input(
+        trajectory,
+        messages=[{"role": "system", "content": "subtask"}, {"role": "user", "content": "do X"}],
+        tools=subagent_tools,
+        request_kind="collab_spawn",
+    ))
+    assert ctx_with_tools.tools == subagent_tools
+    assert trajectory.metadata["request_tools"] == mainline_tools
+
+    ctx_without_tools = asyncio.run(parser.build_turn_input(
+        trajectory,
+        messages=[{"role": "system", "content": "subtask"}, {"role": "user", "content": "do Y"}],
+        tools=None,
+        request_kind="collab_spawn",
+    ))
+    assert ctx_without_tools.tools is None
+    assert trajectory.metadata["request_tools"] == mainline_tools

@@ -740,9 +740,12 @@ class Router:
                 slots = self._select_slots(request_id)
                 # Per-request rendezvous id shared by both halves; unrelated to rid.
                 room = random.getrandbits(BOOTSTRAP_ROOM_BITS)
+                prompt_len = getattr(request.state, "prompt_len", None)
                 # Build every body before creating any task.
                 bodies = {
-                    worker_type: self._inject(body_bytes, slots, worker_type=worker_type, room=room)
+                    worker_type: self._inject(
+                        body_bytes, slots, worker_type=worker_type, room=room, prompt_len=prompt_len
+                    )
                     for worker_type in slots
                 }
                 tasks = {
@@ -911,6 +914,7 @@ class Router:
         *,
         worker_type: str,
         room: int,
+        prompt_len: int | None = None,
     ) -> bytes:
         """Add the per-target routing fields to one copy of the ``/generate`` body.
 
@@ -953,8 +957,12 @@ class Router:
                 # Prefill covers [start_len, prompt_len); decode only needs
                 # [prompt_len, seqlen - 1). Asking decode for the wider range
                 # transports every prompt row a second time, only for the parser
-                # to discard that copy.
-                payload["routed_experts_start_len"] = len(payload["input_ids"])
+                # to discard that copy. Under multimodal, input_ids is folded
+                # (1 pad token per image) so its length is smaller than the
+                # expanded prompt length SGLang indexes routed_experts by.
+                payload["routed_experts_start_len"] = (
+                    prompt_len if prompt_len is not None else len(payload["input_ids"])
+                )
         return json.dumps(payload).encode("utf-8")
 
     # -------------------------------------------------------------------------
