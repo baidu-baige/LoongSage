@@ -115,11 +115,13 @@ class AgentFlow:
         self.mask_offpolicy_in_partial_rollout = self.config.rollout.mask_offpolicy_in_partial_rollout
         self.trajectory_store = TrajectoryStore()
         # ds_sandbox_clients: one shared sandbox client per data source.
-        # _sandbox_ids / _sandbox_contexts: per-trajectory sandbox id and its
-        # prepare_sandbox result, kept so partial resume reuses the same sandbox.
+        # _sandbox_ids / _sandbox_contexts / _sandbox_ds_indices: per-trajectory sandbox id,
+        # its prepare_sandbox result and owning data source, kept so partial resume reuses
+        # the same sandbox and release works after the trajectory has left the store.
         self.ds_sandbox_clients: dict[int, SandboxClient | None] = {}
         self._sandbox_ids: dict[str, str] = {}
         self._sandbox_contexts: dict[str, dict[str, Any]] = {}
+        self._sandbox_ds_indices: dict[str, int] = {}
         # Set once the exit-time sweep has run, so the signal handler and main()'s
         # finally do not repeat it.
         self._sandboxes_deleted = False
@@ -654,6 +656,7 @@ class AgentFlow:
                 if result_sandbox_id is not None:
                     self._sandbox_ids[traj.trajectory_id] = result_sandbox_id
                     self._sandbox_contexts[traj.trajectory_id] = sandbox_context
+                    self._sandbox_ds_indices[traj.trajectory_id] = ds_index
                 if not keep_sandbox:
                     await self._release_sandbox(traj.trajectory_id)
 
@@ -661,11 +664,11 @@ class AgentFlow:
         """Delete a sandbox retained for partial resume."""
         self._sandbox_contexts.pop(trajectory_id, None)
         sandbox_id = self._sandbox_ids.pop(trajectory_id, None)
+        ds_index = self._sandbox_ds_indices.pop(trajectory_id, None)
         if sandbox_id is None:
             return
         try:
             # A trajectory's data source owns the client that created its sandbox.
-            ds_index = self.trajectory_store.trajectory_data[trajectory_id][-1].ds_index
             await asyncio.to_thread(self.ds_sandbox_clients[ds_index].delete, sandbox_id)
         except Exception as exc:
             logger.warning("[%s] Failed to delete sandbox %s: %s", trajectory_id, sandbox_id, exc)

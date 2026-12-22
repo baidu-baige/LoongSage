@@ -124,7 +124,7 @@ class TrajQueue:
                 raise ValueError("All trajectories in a group must have the same ds_index")
             self.groups[trajectory.prompt_id][trajectory.trajectory_id] = trajectory
             self.tid_pid_map[trajectory.trajectory_id] = trajectory.prompt_id
-            self._cond.notify()
+            self._cond.notify_all()
 
     def pop(self, trajectory_id: str | None = None) -> Trajectory | None:
         """Pop a single Trajectory.
@@ -140,7 +140,7 @@ class TrajQueue:
                 traj = self.groups[prompt_id].pop(trajectory_id)
                 self.group_scored.discard(prompt_id)
                 self._cleanup_group(prompt_id)
-                self._cond.notify()
+                self._cond.notify_all()
                 return traj
             else:
                 for prompt_id, group in self.groups.items():
@@ -150,7 +150,7 @@ class TrajQueue:
                         self.tid_pid_map.pop(first_tid)
                         self.group_scored.discard(prompt_id)
                         self._cleanup_group(prompt_id)
-                        self._cond.notify()
+                        self._cond.notify_all()
                         return traj
                 return None
 
@@ -224,7 +224,7 @@ class TrajQueue:
                         next(iter(group.values())).ds_index not in self.group_rm_ds or pid in self.group_scored
                     ):
                         result = self._pop_n_from_group(pid, group_size)
-                        self._cond.notify()
+                        self._cond.notify_all()
                         return result
             elif prompt_id in self.groups:
                 group = self.groups[prompt_id]
@@ -233,7 +233,7 @@ class TrajQueue:
                     next(iter(group.values())).ds_index not in self.group_rm_ds or prompt_id in self.group_scored
                 ):
                     result = self._pop_n_from_group(prompt_id, group_size)
-                    self._cond.notify()
+                    self._cond.notify_all()
                     return result
             return None
 

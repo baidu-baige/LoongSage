@@ -835,7 +835,11 @@ def create_tokenizer_manager(
     manager_config = tokenizer_config.manager
     mode = str(manager_config.mode).strip().lower() if manager_config else "thread"
     default_workers = min(4, os.cpu_count() or 1)
-    num_workers = int(manager_config.num_workers if manager_config and manager_config.num_workers else default_workers)
+    num_workers = int(
+        manager_config.num_workers
+        if manager_config is not None and manager_config.num_workers is not None
+        else default_workers
+    )
     if num_workers < 1:
         raise ValueError(f"tokenizer.manager.num_workers must be >= 1, got {num_workers}")
 
