@@ -185,3 +185,23 @@ index 39dc5982b..715e1f76f 100644
  
          # --- Per-layer n-gram embedding ---
          ple_layer_ids = list(getattr(text_config, "ple_layer_ids", None) or [])
+diff --git a/src/megatron/bridge/models/qwen/modeling_qwen4_exp/vl_model.py b/src/megatron/bridge/models/qwen/modeling_qwen4_exp/vl_model.py
+--- a/src/megatron/bridge/models/qwen/modeling_qwen4_exp/vl_model.py
++++ b/src/megatron/bridge/models/qwen/modeling_qwen4_exp/vl_model.py
+@@ -49,6 +49,7 @@ class Qwen4ExpVLModelConfig(Qwen4ExpModelConfig):
+     vision_start_token_id: int
+     vision_end_token_id: int
+     scatter_embedding_sequence_parallel: bool = False
++    freeze_vision_model: bool = False
+
+     def estimate_vision_flops(
+         self,
+@@ -134,6 +135,8 @@ class Qwen4ExpVLModel(MegatronModule):
+             post_process=True,
+             pg_collection=pg_collection,
+         )
++        if config.freeze_vision_model:
++            self.vision_model.requires_grad_(False)
+
+     @classmethod
+     def estimate_flops(
