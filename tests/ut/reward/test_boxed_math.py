@@ -230,5 +230,24 @@ class TestBoxedMathVariableApprox(unittest.TestCase):
                 self.assertEqual(_score(f"\\boxed{{{pred}}}", label).final_reward, 0.0)
 
 
+class TestSympyWorkerCleanup(unittest.TestCase):
+    def test_init_kills_process_and_closes_pipes_when_recv_raises(self):
+        from unittest.mock import MagicMock, patch
+        from coda.reward.functions import boxed_math
+
+        fake_proc = MagicMock()
+        with (
+            patch.object(boxed_math.subprocess, "Popen", return_value=fake_proc),
+            patch.object(boxed_math._SympyWorker, "_recv", side_effect=EOFError("worker died")),
+        ):
+            with self.assertRaises(EOFError):
+                boxed_math._SympyWorker()
+
+        fake_proc.kill.assert_called_once()
+        fake_proc.wait.assert_called_once()
+        fake_proc.stdin.close.assert_called_once()
+        fake_proc.stdout.close.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
