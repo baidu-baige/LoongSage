@@ -272,9 +272,10 @@ def setup_routing_replay(config: DictConfig, batch: dict, model_chunk: torch.nn.
 def _uses_mrope(model_chunk: torch.nn.Module) -> bool:
     """Whether this model needs explicit 3D MRoPE position_ids (Qwen VL family).
 
-    Plain rope models ignore ``position_ids`` entirely, so they keep passing None.
+    Bridge keeps ``position_embedding_type`` on the outer model config, but
+    ``mrope_section`` is available on both the transformer config and legacy providers.
     """
-    return getattr(get_model_config(model_chunk), "position_embedding_type", None) == "mrope"
+    return getattr(get_model_config(model_chunk), "mrope_section", None) is not None
 
 
 def _make_rope_index_fn(model_chunk: torch.nn.Module) -> Callable[[torch.Tensor, torch.Tensor], torch.Tensor]:

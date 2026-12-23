@@ -40,9 +40,12 @@ def setup_worker(config):
     # Ray exposes just the assigned physical NPU to each training rank.
     torch.npu.set_device(0)
     model = config.megatron.model
-    if model.context_parallel_size != 1:
-        raise ValueError("Ascend GDN requires CP1")
-    install_gdn_kernels()
+    if model.context_parallel_size > 1:
+        # Headwise CP exchanges heads for full sequences before calling the local GDN kernels.
+        if getattr(model, "linear_cp_mode", None) not in (None, "headwise"):
+            raise ValueError("Ascend GDN requires linear_cp_mode='headwise' when CP > 1")
+        model.linear_cp_mode = "headwise"
+    install_gdn_kernels(headwise_cp=model.context_parallel_size > 1)
 
     # transfer_to_npu makes grad.is_cuda true. Keep MCore's dense embedding
     # backward instead of compiling the CUDA Triton token sort on Ascend.
@@ -50,11 +53,13 @@ def setup_worker(config):
 
     fused_embedding_wgrad.HAVE_TRITON = False
     if model.pipeline_model_parallel_size > 1:
+        # Use native ordered P2P for payloads and skip MCore's post-batch device sync.
+        model.batch_p2p_comm = False
         install_pipeline_p2p()
 
 
 def install_pipeline_p2p():
-    """Use Megatron's ordered isend/irecv for variable shapes and payloads on HCCL."""
+    """Use Megatron's ordered isend/irecv for variable pipeline shapes on HCCL."""
     from megatron.core.pipeline_parallel import p2p_communication
 
     # MCore always uses _batched_p2p_ops for shapes, even with batch_p2p_comm=False.
@@ -65,11 +70,35 @@ def install_pipeline_p2p():
     p2p_communication._batched_p2p_ops = exchange
 
 
-def install_gdn_kernels():
+def install_gdn_kernels(*, headwise_cp=False):
     """Bind AscendC GDN and MegatronAdaptor's convolution and L2 norm."""
     from fla_npu.ops import ascendc
     from megatron.core.ssm.gated_delta_net import common, gdn
     from megatron_adaptor.patches.megatron import gdn_packed_seq as fallback
+
+    def a2a_cp_to_hp(qkvzba, in_proj_split_sections, cp_size, cp_group, cu_seqlens_q, seq_len, packed_seq_params):
+        if cp_size == 1:
+            return common.a2a_cp_to_hp(
+                qkvzba, in_proj_split_sections, cp_size, cp_group, cu_seqlens_q, seq_len, packed_seq_params
+            )
+
+        # Group each projection by destination rank before a single all-to-all.
+        # Last-dim index_select would dispatch a slow InplaceIndexAdd in NPU backward.
+        sections = qkvzba.split(in_proj_split_sections, dim=-1)
+        qkvzba = torch.cat([x.unflatten(-1, (cp_size, -1)) for x in sections], dim=-1).flatten(-2)
+
+        is_thd = packed_seq_params is not None and packed_seq_params.qkv_format == "thd"
+        qkvzba = common.tensor_a2a_cp2hp(
+            qkvzba, seq_dim=0, head_dim=-1, cp_group=cp_group, undo_attention_load_balancing=not is_thd
+        )
+        if not is_thd:
+            return qkvzba, None
+        idx, inv = common._build_thd_cp_a2a_perm(cu_seqlens_q, cp_size, seq_len)
+        return qkvzba.index_select(0, idx), inv
+
+    if headwise_cp:
+        # GDN imports this helper by name. Leave other MCore attention modules untouched.
+        gdn.a2a_cp_to_hp = a2a_cp_to_hp
 
     class AscendGDN(torch.autograd.Function):
         @staticmethod
@@ -97,12 +126,12 @@ def install_gdn_kernels():
 
     def conv(*args, cp_context=None, **kwargs):
         if cp_context is not None:
-            raise NotImplementedError("Ascend GDN requires CP1")
+            raise NotImplementedError("Ascend GDN does not support chunkwise CP")
         return fallback._npu_causal_conv1d(*args, **kwargs)
 
     def delta(q, k, v, g, beta, *, cu_seqlens=None, cp_context=None, **kwargs):
         if cp_context is not None:
-            raise NotImplementedError("Ascend GDN requires CP1")
+            raise NotImplementedError("Ascend GDN does not support chunkwise CP")
         # A2 fused backward requires BF16, 128-wide heads and MCore's training defaults.
         if (
             q.dtype != torch.bfloat16 or k.size(-1) != 128 or v.size(-1) != 128
