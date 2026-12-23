@@ -1,0 +1,22 @@
+--- a/npu.Dockerfile
++++ b/npu.Dockerfile
+@@ -130,6 +130,7 @@
+     case "$DEVICE_TYPE" in \
+       950) MF_SOC_VERSION="A5" ;; \
+       a3)  MF_SOC_VERSION="A3" ;; \
++      910b) MF_SOC_VERSION="A2" ;; \
+       *)   echo "Unsupported DEVICE_TYPE for mfcli kernel install: $DEVICE_TYPE" >&2; \
+            exit 1 ;; \
+     esac; \
+@@ -205,8 +206,10 @@
+ RUN set -eux; \
+     mkdir /tmp/sgl-kernel-npu; \
+     cd /tmp/sgl-kernel-npu; \
++    KERNEL_DEVICE_TYPE="${DEVICE_TYPE}"; \
++    if [ "$DEVICE_TYPE" = "910b" ]; then KERNEL_DEVICE_TYPE="a3"; fi; \
+     wget \
+-      "https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/sgl-kernel-npu-${SGLANG_KERNEL_NPU_TAG}-torch${PYTORCH_VERSION}-py312-cann${CANN_VERSION}-${DEVICE_TYPE}-$(arch).zip"; \
++      "https://github.com/sgl-project/sgl-kernel-npu/releases/download/${SGLANG_KERNEL_NPU_TAG}/sgl-kernel-npu-${SGLANG_KERNEL_NPU_TAG}-torch${PYTORCH_VERSION}-py312-cann${CANN_VERSION}-${KERNEL_DEVICE_TYPE}-$(arch).zip"; \
+     unzip ./*.zip; \
+     ${PIP_INSTALL} \
+         ./sgl_kernel_npu*.whl \
