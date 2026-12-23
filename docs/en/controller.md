@@ -28,7 +28,7 @@ The Controller is not responsible for implementing the Agent, data sources, GPU 
 | File | Core Objects | Role |
 | --- | --- | --- |
 | `trainer.py` | `Trainer`, `Mode` | Top-level entry point and training-flow orchestration |
-| `rollout_sampler.py` | `RolloutSampler`, `SlidingWindowStrategy` | Sampling coordination, evaluation coordination, and the fully-async sliding-window strategy |
+| `rollout_sampler.py` | `RolloutSampler`, `StalenessGuard`, `WindowPolicy` | Sampling coordination, evaluation coordination, the fully-async scheduler and sliding-window policies |
 | `rollout_manager.py` | `RolloutManager` | Rollout Worker lifecycle management |
 | `train_manager.py` | `TrainManager` | Train Worker lifecycle management |
 | `teacher_manager.py` | `TeacherManager` | OPD Teacher Worker lifecycle management |
@@ -62,8 +62,8 @@ Trainer
                          |-- agentflow (cross-package)
                          |-- traj_queue (cross-package, held by AgentFlow)
                          |-- data_filter (cross-package)
-                         |-- pipeline_buf (cross-package, fully-async only)
-                         `-- _strategy (within Controller, fully-async only)
+                         |-- _staleness (StalenessGuard, within Controller, fully-async only)
+                         `-- _policy (WindowPolicy, within Controller, fully-async only)
 ```
 
 Here "holding" denotes object references within the Controller's lifecycle, not class inheritance. The three Managers have no direct dependencies on each other; they are coordinated by `Trainer` according to execution phase.
@@ -176,7 +176,7 @@ Source: [coda/controller/rollout_sampler.py](../../coda/controller/rollout_sampl
 - **Trajectory aggregation**: consume trajectory groups from AgentFlow's `TrajQueue` once they are complete per prompt.
 - **Admission filtering**: use `DataFilter` to decide whether a trajectory group enters training, and aggregate sampling metrics.
 - **Evaluation coordination**: on an evaluation round, dispatch the evaluation sets alongside the training rollout, route evaluation trajectories out of the training batch, and report the aggregated `eval/*` metrics.
-- **Thread and backpressure control**: in fully async mode, run the rollout and collector threads, gate the dispatch quota by the `PipelineBuffer` watermark, and maintain pause / resume / stop state.
+- **Thread and backpressure control**: in fully async mode, run the rollout and collector threads, let `StalenessGuard` compute the dispatch budget and pick each step's training groups, and maintain pause / resume / stop state.
 
 `RolloutSampler` is not responsible for the final DP split of distributed training batches; that step is performed by `Trainer` via the data processor.
 
@@ -195,21 +195,21 @@ Trainer main thread              rollout thread             collector thread
      |                                 |                            |
      |                         rollout_loop()                       |
      |                                 |                            |
-     |                    SlidingWindowStrategy                     |
+     |          StalenessGuard.dispatch_budget(WindowPolicy)        |
      |                    computes dispatchable groups              |
      |                                 |                            |
      |                           AgentFlow tasks                    |
      |                                 |                            |
      |                                 `------> TrajQueue ----------+
      |                                                              |
-     `---------------- async_get() <--- PipelineBuffer <--- complete groups
+     `------ take_batch() <--- StalenessGuard <--- complete groups (mark_ready)
 ```
 
-The fully asynchronous scheduling strategy is produced by `create_strategy()` from `fully_async.sliding_window` and serialized across threads by `_ThreadSafeStrategy`:
+Fully asynchronous scheduling has two layers: `create_strategy()` builds a stateless `WindowPolicy` from `fully_async.sliding_window`, which decides how much to dispatch and which completed groups may be collected; `StalenessGuard` records each group's state, sequence number and train-by version, caps the policy's dispatch count so that no group can exceed `fully_async.stale_steps`, and picks each step's training groups by train-by version. All state is protected by a single lock in `StalenessGuard`.
 
 - `no-window`: fills tasks up to the maximum in-flight capacity.
 - `window-gated`: uses window gating to limit dispatch.
-- `windowed-fifo`: manages sequences with window and FIFO semantics.
+- `windowed-fifo`: only collects the first `num_prompts_per_step` groups starting from the oldest uncompleted sequence number.
 
 `RolloutSampler` also maintains pause, resume, stop, cleanup, and fatal-error states so that background-thread exceptions and stop signals can propagate to the training main thread.
 
@@ -223,7 +223,6 @@ The following components are not part of the `coda.controller` package; this dir
 | `RolloutDataSourceWithBuffer` | `coda.data_factory` | Provides prompts, cursors, and unused-prompt buffer state |
 | `AgentFlow` | `coda.agentflow` | Runs the Agent, holds the Router and `TrajQueue`, drives SGLang inference, and produces trajectories |
 | `DataFilter` | `coda.data_factory` | Used by `RolloutSampler` to filter trajectory groups |
-| `PipelineBuffer` | `coda.utils` | Connects the fully-async rollout producer thread and the training consumer thread |
 | `eval_utils` | `coda.utils` | Called by `RolloutSampler` on evaluation rounds to aggregate evaluation trajectories into `eval/*` metrics |
 | `ReplicaGroup` / `SglangEngine` | `coda.backends` | Host the SGLang rollout replicas and Rollout Worker Ray Actors |
 | `MegatronActorWorker` / `MegatronCriticWorker` / `MegatronTeacherWorker` | `coda.backends` | Execute training and Teacher forward passes |
@@ -285,7 +284,7 @@ Evaluation groups never enter the training path: they are not filtered, do not c
 
 ### Fully Asynchronous Flow
 
-When `fully_async.enable=true`, `Trainer` starts a background rollout thread. Rollout and training no longer strictly alternate step by step; instead they form a pipeline through `PipelineBuffer`:
+When `fully_async.enable=true`, `Trainer` starts a background rollout thread. Rollout and training no longer strictly alternate step by step; instead they form a pipeline through `StalenessGuard`:
 
 ```text
 background rollout thread                training main thread
@@ -295,7 +294,7 @@ read data source -> AgentFlow -> TrajQueue   |
        |                                     |
        v                                     |
 collect complete trajectories                |
-     -> PipelineBuffer ---------------------+--> async_get()
+     -> StalenessGuard ---------------------+--> take_batch()
                                              |
                                              v
                                     DP split -> training batch

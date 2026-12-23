@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1800" height="900" viewBox="0 0 1800 900" role="img" aria-labelledby="title desc">
   <title id="title">Coda Fully Async Mode Architecture</title>
-  <desc id="desc">System architecture of Rollout, TrajQueue, Collector, PipelineBuffer, and Trainer, and the pause, cleanup, checkpoint, weight sync, and resume mechanisms at training step boundaries.</desc>
+  <desc id="desc">System architecture of Rollout, TrajQueue, Collector, StalenessGuard, and Trainer, and the pause, cleanup, checkpoint, weight sync, and resume mechanisms at training step boundaries.</desc>
   <defs>
     <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto" markerUnits="strokeWidth">
       <path d="M0,0 L10,5 L0,10 Z" fill="#111827"/>
@@ -90,7 +90,7 @@
   <rect x="1070" y="354" width="34" height="54" rx="6" fill="#d6e5fb" stroke="#668fca" stroke-width="2"/>
   <rect x="1107" y="354" width="34" height="54" rx="6" fill="#d6e5fb" stroke="#668fca" stroke-width="2"/>
   <rect x="1144" y="354" width="34" height="54" rx="6" fill="#d6e5fb" stroke="#668fca" stroke-width="2"/>
-  <text x="1120" y="468" text-anchor="middle" class="box-title">PipelineBuffer</text>
+  <text x="1120" y="468" text-anchor="middle" class="box-title">StalenessGuard</text>
   <text x="1120" y="493" text-anchor="middle" class="small">TrajectoryGroup</text>
 
   <line x1="770" y1="382" x2="810" y2="382" stroke="#111827" stroke-width="2" marker-end="url(#arrow)"/>
