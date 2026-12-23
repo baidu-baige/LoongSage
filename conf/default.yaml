@@ -104,18 +104,15 @@ speculative:
     enable: false
     apply_to: auto           # auto|regular|decode; auto = regular, or decode target in PD mode
     algorithm: null          # eagle|eagle3|nextn|standalone|ngram|dflash|dspark|uno
-    draft_model_path: null   # required for eagle/eagle3/standalone/dflash/dspark
+    draft_model_path: null   # required for eagle/eagle3/standalone/dflash
     draft_model_revision: null
-    # Do not inherit rollout.sglang_args.load_format=dummy: the draft is not
-    # synced in P1, so it must load real weights from its checkpoint.
-    draft_load_format: auto
+    # null = SGLang inherits the target load_format, except that a dummy target
+    # load forces auto: the draft is not synced in P1, so it must load real weights.
+    draft_load_format: null
     num_steps: null
     eagle_topk: null
     num_draft_tokens: null
     options: {}              # other speculative_* SGLang ServerArgs fields
-    metrics:
-      enabled: true
-    allow_unverified_combinations: false
 
 rollout:
   partial: false

@@ -228,39 +228,6 @@ class SglangEngine(RolloutWorker):
         response.raise_for_status()
         return True
 
-    @override
-    def get_speculative_metrics(self) -> dict:
-        """Return raw SGLang metrics for the built-in speculative parser.
-
-        Collects node-0 only. ``/get_server_info`` is tried first; ``/metrics``
-        is a GET endpoint and is mounted only when ``enable_metrics=true``.
-        Failures are debug-logged and never fail the training step.
-        """
-        if self.node_rank != 0:
-            return {}
-
-        base_url = f"http://{self.server_host}:{self.server_port}"
-        result: dict = {}
-        try:
-            response = requests.get(
-                f"{base_url}/get_server_info",
-                headers=admin_auth_headers(),
-                timeout=2.0,
-            )
-            if response.status_code == 200:
-                result["server_info"] = response.json()
-        except Exception as exc:
-            logger.debug("Failed to fetch /get_server_info: %s", exc)
-
-        try:
-            response = requests.get(f"{base_url}/metrics", timeout=2.0)
-            if response.status_code == 200:
-                result["prometheus"] = response.text
-        except Exception as exc:
-            logger.debug("Failed to fetch /metrics: %s", exc)
-
-        return result
-
     def _flush_cache(self, timeout: float = 30.0):
         """Flush the cache of the server."""
         if self.node_rank != 0:

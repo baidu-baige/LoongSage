@@ -146,20 +146,19 @@ P1 is serving-only: the draft stays frozen and only the target model is updated.
 | Field | Default | Description | Constraints |
 | --- | --- | --- | --- |
 | `speculative.rollout.enable` | `false` | Enable built-in speculative decoding. | No generic extension point. |
-| `speculative.rollout.apply_to` | `auto` | Speculative target replica: `auto`, `regular`, `decode`. | `auto` = regular, or decode target in PD mode; prefill receives coordination flags only. |
+| `speculative.rollout.apply_to` | `auto` | Speculative target replica: `auto`, `regular`, `decode`. | `auto` = regular, or decode target in PD mode; in PD mode prefill receives the same flags (except ngram). |
 | `speculative.rollout.algorithm` | `null` | `eagle`, `eagle3`, `nextn`, `standalone`, `ngram`, `dflash`, `dspark`, `uno`. | Required when enable=true. |
-| `speculative.rollout.draft_model_path` | `null` | Draft checkpoint path. | Required for eagle/eagle3/standalone/dflash/dspark; optional for nextn/ngram. |
-| `speculative.rollout.draft_load_format` | `auto` | Draft load format. | Do not inherit `rollout.sglang_args.load_format: dummy`, or the draft is random. |
+| `speculative.rollout.draft_model_path` | `null` | Draft checkpoint path. | Required for eagle/eagle3/standalone/dflash; optional for dspark when the target checkpoint bundles the draft, and for nextn/ngram. |
+| `speculative.rollout.draft_load_format` | `null` | Draft load format. | `null` reuses the target load format, but a `dummy` target forces `auto`; explicit `dummy` is rejected. |
 | `speculative.rollout.num_steps` / `eagle_topk` / `num_draft_tokens` | `null` | SGLang speculative knobs. | Positive when set. |
 | `speculative.rollout.options` | `{}` | Other `speculative_*` SGLang `ServerArgs` fields. | Unknown keys are rejected. |
-| `speculative.rollout.metrics.enabled` | `true` | Collect acceptance metrics. | Requires SGLang `enable_metrics`. |
-| `speculative.rollout.allow_unverified_combinations` | `false` | Opt in to R3/multimodal combinations. | Default rejects them. |
 
 With PD disaggregation, `apply_to=auto` selects decode as the speculative target.
 SGLang's EAGLE-family PD handoff requires matching speculative flags on prefill to
-emit draft seed metadata/hidden states, so non-ngram algorithms mirror the built-in
-coordination flags to prefill; `ngram` stays decode-only and prefill strips
-`speculative_*`. Verification/acceleration and metric collection remain decode-only.
+emit draft seed metadata/hidden states, so non-ngram algorithms apply the full
+speculative overlay to prefill as well; `ngram` is applied to decode only.
+Acceptance metrics (`rollout/spec_*`) come from per-request `meta_info`; see
+[Speculative Decoding](speculative-decoding.md).
 
 ### 4.3 sampler / filter / eval
 

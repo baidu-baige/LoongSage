@@ -1,11 +1,11 @@
-"""Unit tests for SGLang engine metrics and weight-update selector.
+"""Unit tests for the SGLang engine weight-update selector.
 
 sglang is stubbed so these tests run in CPU-only CI as well.
 """
 
 import sys
 import types
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -98,38 +98,6 @@ def _engine(node_rank=0):
     engine._cache_flushed = True
     engine.tp_size = 1
     return engine
-
-
-def test_get_speculative_metrics_collects_server_info_and_prometheus():
-    engine = _engine()
-    server_info = Mock(status_code=200)
-    server_info.json.return_value = {"speculative": {"accept_length": 3.0}}
-    metrics = Mock(status_code=200, text="sglang:spec_verify_calls_total 10\n")
-
-    with patch(
-        "coda.backends.sglang.engine.requests.get",
-        side_effect=[server_info, metrics],
-    ):
-        result = engine.get_speculative_metrics()
-
-    assert result["server_info"] == {"speculative": {"accept_length": 3.0}}
-    assert result["prometheus"].startswith("sglang:spec_verify_calls_total")
-
-
-def test_get_speculative_metrics_non_node0_is_empty():
-    engine = _engine(node_rank=1)
-    with patch("coda.backends.sglang.engine.requests.get") as get:
-        assert engine.get_speculative_metrics() == {}
-    get.assert_not_called()
-
-
-def test_get_speculative_metrics_swallows_failures():
-    engine = _engine()
-    with patch(
-        "coda.backends.sglang.engine.requests.get",
-        side_effect=RuntimeError("boom"),
-    ):
-        assert engine.get_speculative_metrics() == {}
 
 
 def test_update_weights_uses_single_selector():

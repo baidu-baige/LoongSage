@@ -101,15 +101,6 @@ class RolloutWorker(ABC):
             requests.RequestException: If the request fails for any reason, including timeout.
         """
 
-    def get_speculative_metrics(self) -> dict:
-        """Return raw speculative engine metrics for the built-in parser.
-
-        Concrete backends may return a dict such as
-        ``{"server_info": {...}, "prometheus": "..."}``. The driver parses the
-        raw payload; the default is empty.
-        """
-        return {}
-
     @abstractmethod
     def shutdown(self):
         """Shutdown the inference engine and clean up resources."""

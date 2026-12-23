@@ -2,14 +2,14 @@
 
 P1 accelerates rollout with a frozen draft model. Draft/MTP joint training is
 tracked separately in #105. This module owns the built-in config validation,
-ServerArgs mapping, PD coordination overlay, weight selector, and metrics
-parsing; there is no generic extension point.
+ServerArgs mapping and PD coordination overlay; there is no generic extension
+point. Acceptance metrics come from per-request SGLang ``meta_info`` and are
+reduced by the rollout sampler.
 """
 
 from __future__ import annotations
 
 import logging
-import re
 from typing import Any
 
 from omegaconf import OmegaConf
@@ -27,22 +27,23 @@ _ALGORITHMS = {
     "dspark": "DSPARK",
     "uno": "UNO",
 }
-_DRAFT_PATH_REQUIRED = {"eagle", "eagle3", "standalone", "dflash", "dspark"}
+# SGLang's startup resolution does not reject a missing draft path for these
+# (it only fills one in for built-in MTP architectures).
+_DRAFT_PATH_REQUIRED = {"eagle", "eagle3", "standalone"}
+# speculative.rollout.<key> -> SGLang ServerArgs field.
+_FIELD_MAP = {
+    "draft_model_path": "speculative_draft_model_path",
+    "draft_model_revision": "speculative_draft_model_revision",
+    "num_steps": "speculative_num_steps",
+    "eagle_topk": "speculative_eagle_topk",
+    "num_draft_tokens": "speculative_num_draft_tokens",
+}
 _OPTION_KEYS = {"uno_lora_path"}
-_RESERVED_OPTION_KEYS = {
+_RESERVED_OPTION_KEYS = set(_FIELD_MAP.values()) | {
     "speculative_algorithm",
-    "speculative_draft_model_path",
-    "speculative_draft_model_revision",
     "speculative_draft_load_format",
-    "speculative_num_steps",
-    "speculative_eagle_topk",
-    "speculative_num_draft_tokens",
 }
 _VALID_APPLY_TO = ("auto", "regular", "decode")
-_METRIC_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eE]+)")
-_LABEL_RE = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="([^"]*)"')
-
-_legacy_warned = False
 
 
 def _get(mapping: Any, key: str, default: Any = None) -> Any:
@@ -55,14 +56,12 @@ def _opts(config: Any) -> Any:
     return _get(_get(config, "speculative", {}), "rollout", {}) or {}
 
 
+def _algorithm(config: Any) -> str:
+    return str(_get(_opts(config), "algorithm", "") or "").lower()
+
+
 def is_speculative_enabled(config: Any) -> bool:
     return bool(_get(_opts(config), "enable", False))
-
-
-def speculative_metrics_enabled(config: Any) -> bool:
-    if not is_speculative_enabled(config):
-        return False
-    return bool(_get(_get(_opts(config), "metrics", {}), "enabled", True))
 
 
 def _sglang_args(config: Any) -> Any:
@@ -80,79 +79,36 @@ def _has_legacy_speculative_args(config: Any) -> bool:
     return False
 
 
-def _warn_legacy_once(config: Any) -> None:
-    global _legacy_warned
-    if _legacy_warned or not _has_legacy_speculative_args(config):
-        return
-    logger.warning(
-        "rollout.sglang_args contains speculative_* fields while "
-        "speculative.rollout.enable is false; treating them as legacy, "
-        "unverified passthrough. Set speculative.rollout.enable=true instead."
-    )
-    _legacy_warned = True
-
-
-def _replica_roles(config: Any) -> tuple[int, int, int]:
-    replicas = _get(_get(config, "rollout", {}), "sglang_replicas", {}) or {}
-    regular = int(_get(_get(replicas, "regular", {}), "num_nodes", 0) or 0)
-    prefill = int(_get(_get(replicas, "prefill", {}), "num_nodes", 0) or 0)
-    decode = int(_get(_get(replicas, "decode", {}), "num_nodes", 0) or 0)
-    return regular, prefill, decode
-
-
 def _target_worker_type(config: Any) -> str:
     apply_to = str(_get(_opts(config), "apply_to", "auto") or "auto").lower()
     if apply_to not in _VALID_APPLY_TO:
         raise ValueError(
             f"speculative.rollout.apply_to must be one of {_VALID_APPLY_TO}, got {apply_to!r}"
         )
-    regular, prefill, decode = _replica_roles(config)
-    is_pd = regular == 0 and prefill > 0 and decode > 0
+    # SglangEngine.validate_config guarantees either regular replicas or both
+    # prefill and decode, so no regular replica means PD mode.
+    replicas = _get(_get(config, "rollout", {}), "sglang_replicas", {}) or {}
+    is_pd = int(_get(_get(replicas, "regular", {}), "num_nodes", 0) or 0) == 0
     if apply_to == "auto":
         return "decode" if is_pd else "regular"
-    if apply_to == "regular":
-        if is_pd or regular == 0:
-            raise ValueError(
-                "speculative.rollout.apply_to=regular requires the regular replica "
-                "(not PD prefill/decode)"
-            )
-        return "regular"
-    if decode == 0:
+    if apply_to == "regular" and is_pd:
+        raise ValueError(
+            "speculative.rollout.apply_to=regular requires the regular replica "
+            "(not PD prefill/decode)"
+        )
+    if apply_to == "decode" and not is_pd:
         raise ValueError(
             "speculative.rollout.apply_to=decode requires a decode replica"
         )
-    return "decode"
-
-
-def _validate_server_args(args: dict[str, Any]) -> None:
-    """Fail fast on unknown SGLang ServerArgs fields (driver-side)."""
-    try:
-        import dataclasses
-
-        from sglang.srt.server_args import ServerArgs
-    except Exception:
-        return
-    if dataclasses.is_dataclass(ServerArgs):
-        known = {field.name for field in dataclasses.fields(ServerArgs)}
-    else:
-        try:
-            import msgspec
-
-            known = {field.name for field in msgspec.structs.fields(ServerArgs)}
-        except Exception:
-            return
-    unknown = sorted(set(args) - known)
-    if unknown:
-        raise ValueError(f"Unknown SGLang ServerArgs fields: {unknown}")
+    return apply_to
 
 
 def validate_speculative_config(config: Any) -> None:
     opts = _opts(config)
     if not _get(opts, "enable", False):
-        _warn_legacy_once(config)
         return
 
-    algorithm = str(_get(opts, "algorithm", "") or "").lower()
+    algorithm = _algorithm(config)
     if not algorithm:
         raise ValueError("speculative.rollout.algorithm is required when enable=true")
     if algorithm not in _ALGORITHMS:
@@ -161,31 +117,18 @@ def validate_speculative_config(config: Any) -> None:
             f"Expected one of {sorted(_ALGORITHMS)}"
         )
 
-    draft_path = _get(opts, "draft_model_path")
-    options = _get(opts, "options", {}) or {}
-    if algorithm in _DRAFT_PATH_REQUIRED and not draft_path:
+    # SGLang rejects a missing draft path for dflash, and a missing
+    # uno_lora_path for uno, when it resolves ServerArgs at startup.
+    if algorithm in _DRAFT_PATH_REQUIRED and not _get(opts, "draft_model_path"):
         raise ValueError(
             f"speculative.rollout.draft_model_path is required for {algorithm}"
         )
-    if algorithm == "nextn" and not draft_path:
-        logger.warning(
-            "nextn without draft_model_path requires MTP weights in the "
-            "target checkpoint"
-        )
-    if algorithm == "uno" and not _get(options, "uno_lora_path"):
-        raise ValueError(
-            "speculative.rollout.options.uno_lora_path is required for uno"
-        )
+    options = _get(opts, "options", {}) or {}
 
     for key in ("num_steps", "num_draft_tokens", "eagle_topk"):
         value = _get(opts, key)
         if value is not None and int(value) <= 0:
             raise ValueError(f"speculative.rollout.{key} must be > 0, got {value}")
-    if algorithm in ("eagle", "eagle3") and _get(opts, "eagle_topk") is None:
-        logger.warning(
-            "speculative.rollout.eagle_topk is unset for %s; SGLang defaults apply",
-            algorithm,
-        )
 
     for key in options.keys():
         key = str(key)
@@ -210,40 +153,7 @@ def validate_speculative_config(config: Any) -> None:
             "draft; use auto or a real weight loader"
         )
 
-    allow = bool(_get(opts, "allow_unverified_combinations", False))
-    trainer = _get(config, "trainer", {}) or {}
-    if _get(trainer, "use_rollout_routing_replay", False) and not allow:
-        raise ValueError(
-            "speculative decoding with trainer.use_rollout_routing_replay is "
-            "unverified; set speculative.rollout.allow_unverified_combinations=true "
-            "to opt in"
-        )
-    if _get(_get(config, "multimodal", {}), "enable", False) and not allow:
-        raise ValueError(
-            "speculative decoding with multimodal is unverified; set "
-            "speculative.rollout.allow_unverified_combinations=true to opt in"
-        )
-    if _get(trainer, "qat", False):
-        logger.warning(
-            "speculative decoding with QAT is enabled; verify draft "
-            "quantization compatibility"
-        )
-    if _get(trainer, "use_rollout_log_probs", False):
-        logger.warning(
-            "speculative decoding with trainer.use_rollout_log_probs is enabled; "
-            "verify logprob consistency"
-        )
-
-    score_centering = _get(_get(config, "algorithm", {}), "score_centering", {}) or {}
-    if _get(score_centering, "enable", False):
-        raise ValueError("speculative decoding is incompatible with score centering")
-
-    train_cfg = _get(_get(config, "speculative", {}), "train", {}) or {}
-    if _get(train_cfg, "enable", False):
-        logger.warning("speculative.train is owned by #105 and ignored by P1")
-
     _target_worker_type(config)
-    _validate_server_args(_build_server_args(config))
 
 
 def _target_load_format(config: Any) -> Any:
@@ -258,17 +168,10 @@ def _target_load_format(config: Any) -> Any:
 
 def _build_server_args(config: Any) -> dict[str, Any]:
     opts = _opts(config)
-    algorithm = str(_get(opts, "algorithm", "") or "").lower()
+    algorithm = _algorithm(config)
     args: dict[str, Any] = {"speculative_algorithm": _ALGORITHMS[algorithm]}
 
-    mapping = {
-        "draft_model_path": "speculative_draft_model_path",
-        "draft_model_revision": "speculative_draft_model_revision",
-        "num_steps": "speculative_num_steps",
-        "eagle_topk": "speculative_eagle_topk",
-        "num_draft_tokens": "speculative_num_draft_tokens",
-    }
-    for src, dst in mapping.items():
+    for src, dst in _FIELD_MAP.items():
         value = _get(opts, src)
         if value is not None:
             args[dst] = value
@@ -286,9 +189,6 @@ def _build_server_args(config: Any) -> dict[str, Any]:
     if draft_load_format is not None:
         args["speculative_draft_load_format"] = draft_load_format
 
-    if _get(_get(opts, "metrics", {}), "enabled", True):
-        args["enable_metrics"] = True
-
     args.update(dict(_get(opts, "options", {}) or {}))
     return args
 
@@ -298,234 +198,29 @@ def apply_speculative_overlay(config: Any) -> None:
 
     Precedence is ``global < replica < speculative``. In PD mode SGLang's
     EAGLE-family handoff needs the same speculative flags on prefill (to emit
-    draft seed metadata/hidden states) and decode, so the coordination flags
-    are mirrored to prefill; acceleration and metrics remain decode-only.
+    draft seed metadata/hidden states) and decode, so the full overlay is
+    applied to both; ngram has no draft model and stays decode-only.
+    Leftover ``speculative_*`` replica args cannot reach here: validation
+    rejects them when the feature is enabled.
     """
     if not is_speculative_enabled(config):
-        _warn_legacy_once(config)
+        if _has_legacy_speculative_args(config):
+            logger.warning(
+                "rollout.sglang_args contains speculative_* fields while "
+                "speculative.rollout.enable is false; treating them as legacy, "
+                "unverified passthrough. Set speculative.rollout.enable=true instead."
+            )
         return
 
     target = _target_worker_type(config)
     targets = {target}
-    algorithm = str(_get(_opts(config), "algorithm", "") or "").lower()
-    if target == "decode" and algorithm != "ngram":
+    if target == "decode" and _algorithm(config) != "ngram":
         targets.add("prefill")
     overrides = _build_server_args(config)
 
-    for worker_type, replica_cfg in config.rollout.sglang_replicas.items():
-        if replica_cfg.get("sglang_args") is None:
-            replica_cfg.sglang_args = OmegaConf.create({})
-
-        for key in list(replica_cfg.sglang_args.keys()):
-            if str(key).startswith("speculative_"):
-                del replica_cfg.sglang_args[key]
-
-        if worker_type in targets and overrides:
-            replica_cfg.sglang_args = OmegaConf.merge(
-                replica_cfg.sglang_args, overrides
-            )
-
-
-def speculative_weight_update_selector(config: Any) -> str:
-    """P1 updates the target only; P2 (#105) switches this to 'all'."""
-    return "target"
-
-
-class SpeculativeMetricsParser:
-    """Parse raw SGLang metrics into ``rollout/speculative/*`` values.
-
-    SGLang exports ``sglang:spec_verify_calls_total`` as a counter and
-    ``sglang:spec_accept_length`` / ``sglang:spec_accept_rate`` as per-engine
-    gauges refreshed on its reporting interval. Each gauge is paired with its
-    series' counter delta and weighted by that delta rather than averaged.
-    """
-
-    def __init__(self) -> None:
-        self._prev_counters: dict[str, dict[tuple[str, str], float]] = {}
-
-    def parse(self, raw: dict[str, dict]) -> dict[str, float]:
-        per_engine: dict[str, list[tuple[str, dict[str, float]]]] = {}
-        for engine_key, entry in raw.items():
-            worker_type = entry.get("worker_type", "regular")
-            if worker_type == "prefill":
-                continue
-            metrics = entry.get("metrics", {}) or {}
-            groups = self._collect_groups(metrics)
-            if groups:
-                per_engine[engine_key] = groups
-
-        if not per_engine:
-            return {}
-
-        verify_total = 0.0
-        accept_length_weighted = 0.0
-        accept_length_weight = 0.0
-        accept_rate_weighted = 0.0
-        accept_rate_weight = 0.0
-        per_type: dict[str, dict[str, float]] = {}
-
-        for engine_key, groups in per_engine.items():
-            worker_type = raw[engine_key].get("worker_type", "regular")
-            prev = self._prev_counters.setdefault(engine_key, {})
-            for series_key, samples in groups:
-                verify_sample = samples.get("counter_verify")
-                verify = self._counter_delta(
-                    prev, series_key, "counter_verify", verify_sample
-                )
-                verify_total += verify
-
-                if verify_sample is None:
-                    weight = 1.0
-                else:
-                    weight = verify
-                if weight <= 0:
-                    continue
-
-                accept_length = samples.get("gauge_accept_length")
-                if accept_length is not None:
-                    accept_length_weighted += accept_length * weight
-                    accept_length_weight += weight
-
-                accept_rate = samples.get("gauge_accept_rate")
-                if accept_rate is not None:
-                    accept_rate_weighted += accept_rate * weight
-                    accept_rate_weight += weight
-
-                bucket = per_type.setdefault(
-                    worker_type, {"length": 0.0, "weight": 0.0}
-                )
-                if accept_length is not None:
-                    bucket["length"] += accept_length * weight
-                    bucket["weight"] += weight
-
-        metrics: dict[str, float] = {}
-        if verify_total > 0:
-            metrics["rollout/speculative/verify_count"] = verify_total
-        if accept_length_weight > 0:
-            metrics["rollout/speculative/accept_length"] = (
-                accept_length_weighted / accept_length_weight
-            )
-        if accept_rate_weight > 0:
-            metrics["rollout/speculative/accept_rate"] = (
-                accept_rate_weighted / accept_rate_weight
-            )
-
-        for worker_type, bucket in per_type.items():
-            if bucket["weight"] > 0:
-                metrics[f"rollout/speculative/accept_length/{worker_type}"] = (
-                    bucket["length"] / bucket["weight"]
-                )
-        return metrics
-
-    @staticmethod
-    def _counter_delta(
-        prev: dict[tuple[str, str], float],
-        series_key: str,
-        name: str,
-        current: float | None,
-    ) -> float:
-        if current is None:
-            return 0.0
-        key = (series_key, name)
-        previous = prev.get(key)
-        value = current if previous is None or current < previous else current - previous
-        prev[key] = current
-        return value
-
-    @classmethod
-    def _collect_groups(
-        cls, metrics: dict[str, Any]
-    ) -> list[tuple[str, dict[str, float]]]:
-        prom_groups = cls._collect_prometheus_groups(metrics.get("prometheus"))
-        info_groups = cls._collect_server_info_groups(metrics.get("server_info"))
-        if not prom_groups:
-            return info_groups
-
-        merged = {key: dict(samples) for key, samples in prom_groups}
-        prom_has_counter = any("counter_verify" in s for s in merged.values())
-        for key, samples in info_groups:
-            target = merged.setdefault(key, {})
-            for kind, value in samples.items():
-                if kind == "counter_verify":
-                    if not prom_has_counter and "counter_verify" not in target:
-                        target[kind] = target.get(kind, 0.0) + value
-                elif kind not in target:
-                    target[kind] = value
-        return list(merged.items())
-
-    @classmethod
-    def _collect_prometheus_groups(
-        cls, prometheus: Any
-    ) -> list[tuple[str, dict[str, float]]]:
-        if not prometheus:
-            return []
-        grouped: dict[tuple[tuple[str, str], ...], dict[str, float]] = {}
-        for line in str(prometheus).splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            match = _METRIC_RE.match(line)
-            if not match:
-                continue
-            name, labels, raw_value = match.group(1), match.group(2) or "", match.group(3)
-            kind = cls._classify(name)
-            if not kind:
-                continue
-            try:
-                value = float(raw_value)
-            except ValueError:
-                continue
-            label_key = tuple(sorted(_LABEL_RE.findall(labels)))
-            series = grouped.setdefault(label_key, {})
-            if kind == "counter_verify":
-                series[kind] = series.get(kind, 0.0) + value
-            else:
-                series[kind] = value
-        return [
-            (f"s{index}", samples)
-            for index, (_, samples) in enumerate(sorted(grouped.items()))
-            if samples
-        ]
-
-    @classmethod
-    def _collect_server_info_groups(
-        cls, server_info: Any
-    ) -> list[tuple[str, dict[str, float]]]:
-        groups: list[dict[str, float]] = []
-
-        def walk(node: Any) -> None:
-            if isinstance(node, dict):
-                direct: dict[str, float] = {}
-                for key, value in node.items():
-                    if isinstance(value, (int, float)) and not isinstance(value, bool):
-                        kind = cls._classify(str(key))
-                        if not kind:
-                            continue
-                        if kind == "counter_verify":
-                            direct[kind] = direct.get(kind, 0.0) + float(value)
-                        elif kind not in direct:
-                            direct[kind] = float(value)
-                if direct:
-                    groups.append(direct)
-                for value in node.values():
-                    if isinstance(value, (dict, list, tuple)):
-                        walk(value)
-            elif isinstance(node, (list, tuple)):
-                for value in node:
-                    walk(value)
-
-        walk(server_info)
-        return [(f"s{index}", samples) for index, samples in enumerate(groups)]
-
-    @staticmethod
-    def _classify(name: str) -> str | None:
-        metric = name.rsplit(":", 1)[-1].lower()
-        if metric.endswith("spec_accept_length"):
-            return "gauge_accept_length"
-        if metric.endswith("spec_accept_rate"):
-            return "gauge_accept_rate"
-        if metric.endswith("spec_verify_calls_total") or metric.endswith(
-            "spec_verify_ct"
-        ):
-            return "counter_verify"
-        return None
+    # SglangEngine.validate_config has already set sglang_args on every replica.
+    replicas = config.rollout.sglang_replicas
+    for worker_type in targets:
+        replicas[worker_type].sglang_args = OmegaConf.merge(
+            replicas[worker_type].sglang_args, overrides
+        )

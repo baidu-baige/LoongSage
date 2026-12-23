@@ -36,49 +36,48 @@ speculative:
 | `dspark` | `DSPARK` |
 | `uno` | `UNO` |
 
-`draft_model_path` 对 eagle/eagle3/standalone/dflash/dspark 必填；`nextn`
-可以使用 target checkpoint 内的 MTP 权重；`ngram` 不需要 draft 路径；`uno`
-需要 `options.uno_lora_path`。
+`draft_model_path` 对 eagle/eagle3/standalone/dflash 必填；`dspark` 在 target
+checkpoint 自带 draft 时可以不填；`nextn` 可以使用 target checkpoint 内的 MTP
+权重；`ngram` 不需要 draft 路径；`uno` 需要 `options.uno_lora_path`。
 
 ## Draft 加载格式
 
 `conf/default.yaml` 默认 `rollout.sglang_args.load_format: dummy`，因为 target
 权重由 trainer 后续推送。P1 不同步 draft，所以 draft 必须从自己的 checkpoint
-加载真实权重。内建逻辑会在 target 使用 `dummy` 时强制
-`speculative_draft_load_format: auto`；显式设置 `draft_load_format: dummy`，或
-需要加载 draft checkpoint 的算法（`ngram` 除外）没有可用 checkpoint 的配置，
-会在启动时被拒绝。
+加载真实权重。`draft_load_format` 默认 `null`：target 使用 `dummy` 时内建逻辑
+强制 `speculative_draft_load_format: auto`，其他情况由 SGLang 沿用 target 的
+加载格式。显式设置 `draft_load_format: dummy` 会在启动时被拒绝。
 
 ## PD 分离
 
 - regular 模式：regular replica 开启投机解码；
 - PD 模式：`apply_to: auto` 选择 decode replica 作为投机目标。SGLang 的
   EAGLE-family PD handoff 需要 prefill 侧使用相同的投机参数来产出 draft seed
-  元数据与 hidden states，因此 prefill 会同步内建的协调参数（不执行
-  verify/加速）；指标采集仍跳过 prefill；`ngram` 不需要 draft handoff，保持
-  decode-only，prefill 删除 `speculative_*`；
+  元数据与 hidden states，因此完整的投机参数会同时注入 prefill 和 decode；
+  `ngram` 不需要 draft handoff，只注入 decode；
 - `apply_to` 可显式设为 `regular` 或 `decode`；`prefill` 不是合法目标。
 
 ## 指标
 
-driver 从 node-0 engine 采集原始 `/get_server_info` 与 `/metrics`，上报：
+SGLang 在每个请求结束时把投机计数写进 `meta_info`（`spec_verify_ct`、
+`spec_num_correct_drafts`、`spec_num_proposed_drafts`）。Router 按轮累加到
+trajectory 上，rollout sampler 再按 step 汇总，随其他 `rollout/*` 指标一起上报：
 
 | 指标 | 含义 |
 | --- | --- |
-| `rollout/speculative/accept_length` | 每次 verify 的平均接受 token 数 |
-| `rollout/speculative/accept_rate` | draft token 接受率 |
-| `rollout/speculative/verify_count` | verify 调用计数增量 |
-| `rollout/speculative/accept_length/<worker_type>` | 按 regular/decode 拆分 |
+| `rollout/spec_accept_length` | 投机轮次的 `completion_tokens` 总和 / `spec_verify_ct` 总和，即每次 verify 平均产出的 token 数（含 bonus token） |
+| `rollout/spec_accept_rate` | `spec_num_correct_drafts` 总和 / `spec_num_proposed_drafts` 总和 |
+| `rollout/spec_verify_count` | 本 step 的 verify 次数总和 |
 
-`verify_count` 使用两次采集之间 `sglang:spec_verify_calls_total` 的计数增量；
-`accept_length` 与 `accept_rate` 按该增量加权，而不是直接平均各引擎的 Gauge。
-指标在 rollout/weight-version 边界采集；采集失败只告警，不影响训练。
+多数据源时另有 `rollout_per_ds/ds<i>_spec_*`。指标是总和之比，长请求按 verify
+次数加权；不依赖 SGLang 的 `/metrics` 端点，也不需要开启 `enable_metrics`。
+
+统计口径与其他 `rollout/*` 指标一致：只统计本 step 完成并进入 sampler 的
+trajectory。被 abort 的请求不写入 trajectory，不计入；partial rollout 跨 step
+续跑的 trajectory 在完成的那个 step 一次性计入。
 
 ## 限制
 
 - draft 冻结；长跑 RL 中 target 策略漂移会降低 acceptance，联合训练见 #105。
-- R3（`trainer.use_rollout_routing_replay`）与多模态默认拒绝；验证后再设置
-  `speculative.rollout.allow_unverified_combinations: true`。
-- Score Centering 要求关闭投机解码。
-- QAT 会告警；需要确认 draft 量化格式兼容。
+- 与 R3（`trainer.use_rollout_routing_replay`）、多模态、QAT 的组合尚未验证。
 - P1 不支持 per-replica 不同算法。

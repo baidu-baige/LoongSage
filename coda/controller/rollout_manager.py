@@ -13,12 +13,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_
 from coda.utils.health_monitor import RolloutHealthMonitor
 from coda.utils import replica_utils
 from coda.transfer_mesh import ChannelMeta
-from coda.backends.sglang.speculative import (
-    SpeculativeMetricsParser,
-    apply_speculative_overlay,
-    speculative_metrics_enabled,
-    speculative_weight_update_selector,
-)
+from coda.backends.sglang.speculative import apply_speculative_overlay
 from coda.backends.sglang.engine import SglangEngine
 from coda.backends.replica_group import ReplicaGroup
  
@@ -43,7 +38,6 @@ class RolloutManager:
             scheduler: Ray scheduler for resource allocation.
         """
         self.config = config
-        self._spec_metrics_parser = SpeculativeMetricsParser()
         self._validate_config()
         self.replica_groups = self._create_replica_groups(scheduler)
 
@@ -244,11 +238,6 @@ class RolloutManager:
                 [engine.resume_memory_occupation.remote(tags=[GPU_MEMORY_TYPE_WEIGHTS]) for engine in new_engines_all]
             )
  
-    def _weight_update_selector(self) -> str:
-        """Return the single SGLang weight-update selector for this run."""
-        config = getattr(self, "config", None)
-        return speculative_weight_update_selector(config)
-
     def async_update_weights(self, meta: ChannelMeta, weight_version: int):
         """Async update weights for all rollout engines.
 
@@ -259,7 +248,6 @@ class RolloutManager:
             meta: The ChannelMeta.
             weight_version: Rollout model version label to expose in SGLang responses.
         """
-        selector = self._weight_update_selector()
         base_meta = dataclasses.asdict(meta)
         base_meta["weight_version"] = str(weight_version)
         handles = []
@@ -269,7 +257,7 @@ class RolloutManager:
             engine_world_size = replica.replica_config.num_gpus_per_replica
             for engine in replica.engines:
                 meta_dict = {**base_meta, "engine_id": len(handles), "rank_base": rank_base}
-                handles.append(engine.update_weights_from_channel.remote(meta_dict, selector))
+                handles.append(engine.update_weights_from_channel.remote(meta_dict))
                 rank_base += engine_world_size
 
         rollout_world_size = meta.world_size - meta.train_world_size
@@ -278,80 +266,6 @@ class RolloutManager:
             f"{rollout_world_size}"
         )
         return handles
-
-    def get_speculative_metrics(
-        self,
-        weight_version: int | None = None,
-        timeout: float = 5.0,
-    ) -> dict[str, float]:
-        """Collect raw SGLang metrics and parse them for the built-in speculative feature.
-
-        Prefill replicas are skipped in PD mode. Collection failures are warnings,
-        never training failures.
-        """
-        config = getattr(self, "config", None)
-        if not self.replica_groups or not speculative_metrics_enabled(config):
-            return {}
-
-        refs = []
-        keys = []
-        entries = []
-        engine_state = getattr(self, "_spec_engine_state", None)
-        if engine_state is None:
-            engine_state = {}
-            self._spec_engine_state = engine_state
-        for group_index, replica in enumerate(self.replica_groups):
-            if replica.worker_type == "prefill":
-                continue
-            for slot_index, engine in enumerate(replica.engines):
-                if engine is None:
-                    continue
-                slot = (replica.worker_type, group_index, slot_index)
-                previous = engine_state.get(slot)
-                if previous is None or previous[0] is not engine:
-                    generation = 0 if previous is None else previous[1] + 1
-                    engine_state[slot] = (engine, generation)
-                else:
-                    generation = previous[1]
-                refs.append(engine.get_speculative_metrics.remote())
-                keys.append(
-                    f"{replica.worker_type}:{group_index}:{slot_index}:g{generation}"
-                )
-                entries.append(replica.worker_type)
-
-        if not refs:
-            return {}
-
-        try:
-            ready, _ = ray.wait(refs, num_returns=len(refs), timeout=timeout)
-        except Exception as exc:
-            logger.warning("Failed waiting for speculative metrics: %s", exc)
-            return {}
-        ready_set = set(ready)
-
-        raw: dict[str, dict] = {}
-        for key, worker_type, ref in zip(keys, entries, refs, strict=True):
-            if ref not in ready_set:
-                logger.warning("Speculative metrics timed out for %s", key)
-                continue
-            try:
-                result = ray.get(ref)
-            except Exception as exc:
-                logger.warning(
-                    "Failed to collect speculative metrics from %s: %s", key, exc
-                )
-                continue
-            raw[key] = {
-                "worker_type": worker_type,
-                "metrics": result or {},
-                "weight_version": weight_version,
-            }
-
-        try:
-            return self._spec_metrics_parser.parse(raw)
-        except Exception:
-            logger.exception("Failed to parse speculative metrics")
-            return {}
 
 
 def _publish_engines(replica_groups, new_engines_per_group, init_results) -> None:

@@ -43,6 +43,12 @@ def _ds_bucket() -> dict:
         "group_total": 0,
         "group_all_correct": 0,
         "group_all_wrong": 0,
+        # Speculative decoding counters summed over trajectories (ratios of sums, not
+        # means of per-request ratios, so long requests weigh by their verify steps).
+        "spec_verify_ct": 0,
+        "spec_accepted_tokens": 0,
+        "spec_correct_drafts": 0,
+        "spec_proposed_drafts": 0,
         # Custom "metric/<spec>" trajectory metadata: spec -> per-trajectory values.
         "extra": {},
     }
@@ -92,6 +98,11 @@ def _accumulate_ds_metrics(bucket: dict, traj_group: TrajectoryGroup, data_sourc
         compaction_events = (num_compact_segments + 1) // 2
         bucket["compactions_per_trajectory"].append(compaction_events)
 
+        bucket["spec_verify_ct"] += t.spec_verify_ct
+        bucket["spec_accepted_tokens"] += t.spec_accepted_tokens
+        bucket["spec_correct_drafts"] += t.spec_correct_drafts
+        bucket["spec_proposed_drafts"] += t.spec_proposed_drafts
+
         for spec, value in eval_utils.metadata_metrics(t.metadata).items():
             bucket["extra"].setdefault(spec, []).append(value)
 
@@ -132,6 +143,15 @@ def _summary_metrics(bucket: dict, key_prefix: str) -> dict[str, int | float]:
     if group_total > 0:
         summary[f"{key_prefix}all_correct_ratio"] = bucket["group_all_correct"] / group_total
         summary[f"{key_prefix}all_wrong_ratio"] = bucket["group_all_wrong"] / group_total
+
+    verify_ct = bucket["spec_verify_ct"]
+    if verify_ct > 0:
+        summary[f"{key_prefix}spec_verify_count"] = verify_ct
+        summary[f"{key_prefix}spec_accept_length"] = bucket["spec_accepted_tokens"] / verify_ct
+        if bucket["spec_proposed_drafts"] > 0:
+            summary[f"{key_prefix}spec_accept_rate"] = (
+                bucket["spec_correct_drafts"] / bucket["spec_proposed_drafts"]
+            )
     return summary
 
 
