@@ -1,14 +1,12 @@
 """DP-rank dispatch utilities for TrajectoryGroup data.
 
-This module provides three layers of functionality:
+This module provides two layers of functionality:
 
 1. Balancing – split a flat list of TrajectoryGroup objects across *dp_size* data-parallel ranks so that the total
    token load is as equal as possible (split_traj_group_by_dp).
 
 2. Serialisation – flatten each rank's subset into per-Segment training rows, store them in Ray Object Store, and
    return a list[Box] of ObjectRef wrappers (put_dp_shards_to_ray).
-
-3. Deserialisation – retrieve and reconstruct one rank's shard from Ray Object Store (get_dp_shard_from_ray).
 """
 
 from __future__ import annotations
@@ -229,80 +227,3 @@ def put_dp_shards_to_ray(dp_traj_groups_list: list[list[TrajectoryGroup]], dp_si
         rollout_data_refs.append(Box(ref))
 
     return rollout_data_refs
-
-
-def get_dp_shard_from_ray(rollout_data_ref: Box) -> dict[str, Any]:
-    """Retrieve and deserialise one DP rank's shard from Ray Object Store.
-
-    Converts segment/triplet indices into sliced tensors.
-    """
-
-    def _unzip(pairs: list[tuple]) -> tuple[list, ...]:
-        """Transpose a list of N-tuples into N lists."""
-        if not pairs:
-            return ()
-        return tuple(list(col) for col in zip(*pairs))
-
-    data = ray.get(rollout_data_ref.ref)
-
-    tokens = data["tokens"]
-    masks = data["loss_masks"]
-    logps = data["rollout_log_probs"]
-
-    # Per-trajectory segment slicing → [traj][seg]
-    seg_toks, seg_masks, seg_logps, seg_rwds = _unzip([
-        _unzip([
-            (
-                tokens[i][s["token_start"]:s["token_end"]],
-                masks[i][s["logprob_start"]:s["logprob_end"]],
-                logps[i][s["logprob_start"]:s["logprob_end"]],
-                s.get("reward"),
-            )
-            for s in segs
-        ]) or ([], [], [], [])
-        for i, segs in enumerate(data["segments"])
-    ]) or ([], [], [], [])
-
-    # Per-trajectory triplet slicing → [traj][seg][trip]
-    trip_toks, trip_masks, trip_logps, trip_rwds, trip_meta = _unzip([
-        _unzip([
-            _unzip([
-                (
-                    tokens[i][s["token_start"]:s["token_end"]],
-                    masks[i][s["logprob_start"]:s["logprob_end"]],
-                    logps[i][s["logprob_start"]:s["logprob_end"]],
-                    s.get("reward"),
-                    s.get("metadata", {}),
-                )
-                for s in seg_trips
-            ]) or ([], [], [], [], [])
-            for seg_trips in trips
-        ]) or ([], [], [], [], [])
-        for i, trips in enumerate(data["triplets"])
-    ]) or ([], [], [], [], [])
-
-    result = {
-        "prompt_id": data["prompt_id"],
-        "tokens": tokens,
-        "loss_masks": masks,
-        "rollout_log_probs": logps,
-        "rollout_weight_versions": data["rollout_weight_versions"],
-        "token_rewards": data["token_rewards"],
-        "rewards": data["rewards"],
-        "response_lengths": data["response_lengths"],
-        "total_lengths": data["total_lengths"],
-        "segment_tokens": seg_toks,
-        "segment_loss_masks": seg_masks,
-        "segment_log_probs": seg_logps,
-        "segment_rewards": seg_rwds,
-        "triplet_tokens": trip_toks,
-        "triplet_loss_masks": trip_masks,
-        "triplet_log_probs": trip_logps,
-        "triplet_rewards": trip_rwds,
-        "triplet_metadata": trip_meta,
-        "metadata": data.get("metadata", []),
-        "ds_indices": data.get("ds_indices", []),
-    }
-    if "rollout_routed_experts" in data:
-        result["rollout_routed_experts"] = data["rollout_routed_experts"]
-    return result
