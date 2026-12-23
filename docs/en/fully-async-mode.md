@@ -11,6 +11,8 @@ python -m coda.controller.trainer --config-name qwen3_30b_a3b/dapo_h20_1node \
   colocate=false fully_async.enable=true
 ```
 
+For a complete, runnable 2-node fully-async recipe (one training node + one rollout node), see [qwen4_35b_a3b/swe_fully_async_h20_2node](../../conf/qwen4_35b_a3b/swe_fully_async_h20_2node.yaml).
+
 ## 1. Key Parameters
 
 The table below summarizes the fully-async switch, parameters directly involved in async scheduling, and related parameters that affect step-boundary cleanup behavior. The following symbols are used throughout: `B` denotes `data_sources[0].num_prompts_per_step`, `N` denotes `data_sources[0].num_trajectories_per_prompt`, and `M` denotes `trainer.mini_batch_size`.
