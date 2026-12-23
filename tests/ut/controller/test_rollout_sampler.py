@@ -1386,8 +1386,8 @@ class TestTriggerGenerationReturnValue:
 class TestFullyAsyncInit:
     """Tests for RolloutSampler initialization in fully_async mode."""
 
-    def test_fully_async_init_creates_pipeline_buf(self):
-        """Test fully_async init creates PipelineBuffer and collector thread."""
+    def test_fully_async_init_creates_staleness_guard(self):
+        """Test fully_async init creates the staleness scheduler and collector thread."""
         from coda.controller.rollout_sampler import RolloutSampler
 
         config = make_minimal_config()
@@ -1398,9 +1398,24 @@ class TestFullyAsyncInit:
         assert sampler.is_fully_async is True
         # One call returns a whole step (num_prompts_per_step groups).
         assert sampler._groups_per_step == 5
-        assert sampler.pipeline_buf is not None
+        assert sampler._staleness is not None
+        assert not hasattr(sampler, "pipeline_buf")
         assert sampler._stopped is False
         assert sampler.step == 0
+
+    @pytest.mark.parametrize("stale_steps", [0, 2, 1.0])
+    def test_fully_async_accepts_integral_stale_steps(self, stale_steps):
+        """Whole numbers written as int or float (e.g. ``1.0`` in YAML) are both valid."""
+        from coda.controller.rollout_sampler import RolloutSampler
+
+        config = make_minimal_config()
+        config.fully_async.enable = True
+        config.fully_async.stale_steps = stale_steps
+
+        sampler = RolloutSampler(config, Mock(), Mock())
+
+        assert sampler._staleness.stale_steps == int(stale_steps)
+        assert sampler._staleness.capacity == sampler._groups_per_step * (1 + int(stale_steps))
 
     def test_fully_async_pause_resume_stop(self):
         """Test pause/resume/stop state transitions."""
@@ -1428,8 +1443,8 @@ class TestFullyAsyncInit:
         sampler.stop()
         assert sampler.is_stopped() is True
 
-    def test_call_fully_async_reads_from_pipeline_buf(self):
-        """Test __call__ in fully_async mode reads from pipeline_buf."""
+    def test_call_fully_async_takes_batch_from_staleness_guard(self):
+        """__call__ in fully_async mode takes the whole step from the staleness scheduler."""
         from coda.controller.rollout_sampler import RolloutSampler
 
         async def _run():
@@ -1438,33 +1453,321 @@ class TestFullyAsyncInit:
 
             sampler = RolloutSampler(config, Mock(), Mock())
 
-            group = create_test_trajectory_group("p0")
-            sampler.pipeline_buf.async_get = AsyncMock(side_effect=[group, group, None])
+            n = sampler._groups_per_step
+            pids = [f"epoch0_step0_ds0_prompt{i}" for i in range(n)]
+            for pid in pids:
+                sampler._staleness.admit(pid)
+            groups = [create_test_trajectory_group(pid) for pid in pids]
+            for pid, group in zip(pids, groups):
+                sampler._staleness.mark_ready(pid, group)
+            sampler._staleness.start_step(0)
 
             result = await sampler(step=0)
 
-            assert len(result) == 2
-            assert result[0] is group
+            assert len(result) == n
+            assert result[0] is groups[0]
 
         asyncio.run(_run())
 
-    def test_call_fully_async_returns_whole_step(self):
-        """One __call__ drains num_prompts_per_step groups, independent of mini_batch_size."""
+
+# ===========================================================================
+# Fully-async step boundary
+# ===========================================================================
+
+class TestFullyAsyncStepBoundary:
+    """What the step-end cleanup does to groups the trainer has not taken yet."""
+
+    @staticmethod
+    def _sampler():
+        """fully-async sampler, stale_steps=1, partial rollout on, B=5."""
         from coda.controller.rollout_sampler import RolloutSampler
 
-        async def _run():
-            config = make_minimal_config()
-            config.fully_async.enable = True
-            # mini_batch_size not divisible by num_trajectories_per_prompt.
-            config.trainer.mini_batch_size = 3
+        config = make_minimal_config(
+            fully_async={"enable": True, "stale_steps": 1},
+            rollout={"partial": True},
+        )
+        agentflow = Mock()
+        agentflow.abort = AsyncMock()
+        traj_queue = Mock()
+        traj_queue.is_empty = Mock(return_value=True)
+        agentflow.traj_queue = traj_queue
+        return RolloutSampler(config, [Mock()], agentflow)
 
-            sampler = RolloutSampler(config, Mock(), Mock())
-            groups = [create_test_trajectory_group(f"p{i}") for i in range(6)]
-            sampler.pipeline_buf.async_get = AsyncMock(side_effect=groups)
+    @pytest.mark.asyncio
+    async def test_cleanup_keeps_groups_waiting_for_the_trainer(self):
+        """Groups that finished generating must still be there after the step ends."""
+        sampler = self._sampler()
+        guard = sampler._staleness
+        b = sampler._groups_per_step
+        pid = lambda i: f"epoch0_step0_ds0_prompt{i}"
+        guard.start_step(0)
 
-            result = await sampler(step=0)
+        # 2B groups at version 0; the first B are trained this step.
+        for i in range(2 * b):
+            guard.admit(pid(i))
+        for i in range(b):
+            guard.mark_ready(pid(i), group=i)
+        assert len(guard.take_batch(b, timeout=0.2)) == b
 
-            assert result == groups[:5]
-            assert sampler.pipeline_buf.async_get.await_count == 5
+        # The other B finish during training.
+        for i in range(b, 2 * b):
+            guard.mark_ready(pid(i), group=i)
+        assert guard.size == b
 
-        asyncio.run(_run())
+        await sampler._cleanup(set(), step=0)
+
+        assert guard.size == b
+
+    @pytest.mark.asyncio
+    async def test_cleanup_keeps_groups_put_back_by_an_earlier_cleanup(self):
+        """Eval runs its own cleanup after the training rollout was cleaned up."""
+        sampler = self._sampler()
+        guard = sampler._staleness
+        b = sampler._groups_per_step
+        pid = "epoch0_step0_ds0_prompt0"
+        guard.start_step(0)
+        guard.admit(pid)
+
+        # Two cleanups in a row (training, then eval).
+        await sampler._cleanup(set(), step=0)
+        await sampler._cleanup(set(), step=0)
+
+        assert guard.view().untrained == 1
+        assert guard.train_by_of(pid) == 1
+
+    @pytest.mark.asyncio
+    async def test_cleanup_retires_only_the_groups_it_discards(self):
+        """A group put back to the datasource is kept; an incomplete one is retired."""
+        sampler = self._sampler()
+        guard = sampler._staleness
+        b = sampler._groups_per_step
+        kept, discarded = "epoch0_step0_ds0_prompt0", "epoch0_step0_ds0_prompt1"
+        guard.start_step(0)
+        guard.admit(kept)
+        guard.admit(discarded)
+
+        # Both cut at the boundary; the incomplete one is discarded.
+        drained = [
+            create_test_trajectory(f"{kept}_t0", prompt_id=kept, status="aborted"),
+            create_test_trajectory(f"{kept}_t1", prompt_id=kept, status="aborted"),
+            create_test_trajectory(f"{discarded}_t0", prompt_id=discarded, status="aborted"),
+        ]
+        sampler.traj_queue.is_empty = Mock(side_effect=[False, True])
+        sampler.traj_queue.pop_all = Mock(return_value=drained)
+
+        with patch('coda.controller.rollout_sampler.track'):
+            await sampler._cleanup(set(), step=0)
+
+        assert guard.view().untrained == 1
+        assert guard.train_by_of(kept) == 1
+        assert guard.train_by_of(discarded) is None
+        sampler.datasources[0].add.assert_called_once()
+        assert sampler.datasources[0].add.call_args.args[0][0].prompt_id == kept
+
+
+    @pytest.mark.asyncio
+    async def test_cleanup_tells_the_guard_when_a_restored_group_started(self):
+        """A group cut at the boundary keeps its first token's deadline."""
+        sampler = self._sampler()
+        guard = sampler._staleness
+        started, waiting = "epoch0_step0_ds0_prompt0", "epoch0_step0_ds0_prompt1"
+        guard.start_step(0)
+        guard.admit(started)
+        guard.admit(waiting)
+
+        size = sampler.config.data_sources[0].num_trajectories_per_prompt
+
+        def cut(name, version, i):
+            return create_test_trajectory(f"{name}_t{i}", prompt_id=name, status="aborted",
+                                          start_rollout_weight_version=version)
+
+        sampler.traj_queue.is_empty = Mock(side_effect=[False, True])
+        sampler.traj_queue.pop_all = Mock(return_value=[cut(started, 0, i) for i in range(size)]
+                                           + [cut(waiting, -1, i) for i in range(size)])
+        with patch('coda.controller.rollout_sampler.track'):
+            await sampler._cleanup(set(), step=0)
+        guard.start_step(1)
+
+        assert guard.train_by_of(started) == 1  # first token under version 0
+        assert guard.train_by_of(waiting) == 2  # no token yet: as if it started in step 1
+
+    @pytest.mark.asyncio
+    async def test_collector_tells_the_guard_when_a_finished_group_started(self):
+        """A group that began generating later than it was admitted is trained by its own deadline."""
+        from coda.controller.rollout_sampler import PENDING
+
+        sampler = self._sampler()
+        guard = sampler._staleness
+        pid = "epoch0_step0_ds0_prompt0"
+        group_size = sampler.config.data_sources[0].num_trajectories_per_prompt
+        guard.start_step(0)
+        guard.admit(pid)
+        group = TrajectoryGroup(prompt_id=pid, trajectories=[
+            create_test_trajectory(f"{pid}_t{i}", prompt_id=pid, status="completed",
+                                   start_rollout_weight_version=1)
+            for i in range(group_size)
+        ])
+        seen = []
+
+        def next_group(timeout, will_collect):
+            if seen:  # the loop stops on its next iteration
+                sampler._stopped = True
+                return None
+            seen.append(1)
+            return group
+
+        sampler.traj_queue.wait_for_group = next_group
+        sampler._pre_process = Mock(return_value=group)
+
+        sampler._collect_groups_loop()
+
+        assert guard.train_by_of(pid) == 2  # not 1: it was admitted in step 0 but started in step 1
+        assert all(e.state != PENDING for e in guard._entries.values())
+
+
+# ===========================================================================
+# Fully-async collection gate
+# ===========================================================================
+
+class TestFullyAsyncWillCollect:
+    """What the collector is allowed to take out of the trajectory queue."""
+
+    @staticmethod
+    def _sampler(sliding_window="no-window"):
+        from coda.controller.rollout_sampler import RolloutSampler, create_strategy
+
+        config = make_minimal_config(
+            fully_async={"enable": True, "stale_steps": 1, "sliding_window": sliding_window},
+        )
+        sampler = RolloutSampler(config, [Mock()], Mock())
+        sampler._policy = create_strategy(config)
+        return sampler
+
+    @staticmethod
+    def _group(prompt_id, status="completed", is_eval=False):
+        traj = create_test_trajectory(f"{prompt_id}_t0", prompt_id=prompt_id, status=status)
+        return {traj.trajectory_id: traj.model_copy(update={"is_eval": is_eval})}
+
+    def test_collects_an_admitted_group(self):
+        sampler = self._sampler()
+        pid = "epoch0_step0_ds0_prompt0"
+        sampler._staleness.admit(pid)
+
+        assert sampler._will_collect(self._group(pid)) is True
+
+    def test_holds_aborted_and_eval_groups(self):
+        sampler = self._sampler()
+        pid = "epoch0_step0_ds0_prompt0"
+        sampler._staleness.admit(pid)
+
+        assert sampler._will_collect(self._group(pid, status="aborted")) is False
+        assert sampler._will_collect(self._group(pid, is_eval=True)) is False
+
+    def test_windowed_fifo_holds_groups_outside_the_window(self):
+        sampler = self._sampler(sliding_window="windowed-fifo")
+        b = sampler._groups_per_step
+        pids = [f"epoch0_step0_ds0_prompt{i}" for i in range(b + 2)]
+        for pid in pids:
+            sampler._staleness.admit(pid)
+
+        # Window covers sequences 0..B-1, so prompt B is held back.
+        assert sampler._will_collect(self._group(pids[b - 1])) is True
+        assert sampler._will_collect(self._group(pids[b])) is False
+
+
+# ===========================================================================
+# Fully-async dispatch
+# ===========================================================================
+
+class TestFullyAsyncDispatch:
+    """What ``_trigger_generation`` sends out in fully-async mode."""
+
+    class _Datasource:
+        """Stands in for RolloutDataSourceWithBuffer: put-back groups first, then fresh ones."""
+
+        def __init__(self):
+            self.buffer = []
+            self.fresh = 0
+
+        def get_buffer_length(self):
+            return len(self.buffer)
+
+        def get(self, num, step):
+            taken, self.buffer = self.buffer[:num], self.buffer[num:]
+            out = list(taken)
+            while len(out) < num:
+                out.append(create_test_trajectory_group(f"epoch0_step{step}_ds0_prompt{self.fresh}"))
+                self.fresh += 1
+            return out
+
+    @staticmethod
+    def _sampler(sliding_window, datasource):
+        from coda.controller.rollout_sampler import RolloutSampler, create_strategy
+
+        config = make_minimal_config(
+            fully_async={"enable": True, "stale_steps": 1, "sliding_window": sliding_window},
+        )
+        agentflow = Mock()
+        agentflow.generate = AsyncMock()
+        sampler = RolloutSampler(config, [datasource], agentflow)
+        sampler._policy = create_strategy(config)
+        return sampler
+
+    @pytest.mark.asyncio
+    async def test_put_back_group_goes_out_even_when_the_window_is_full(self):
+        """window-gated closes its window on the put-back group itself; it must still resume."""
+        datasource = self._Datasource()
+        sampler = self._sampler("window-gated", datasource)
+        guard = sampler._staleness
+        b = sampler._groups_per_step
+        guard.start_step(0)
+        for i in range(2 * b):  # sequence numbers 0..2B-1 fill the whole window
+            guard.admit(f"epoch0_step0_ds0_prompt{i}")
+        for i in range(1, b + 1):
+            pid = f"epoch0_step0_ds0_prompt{i}"
+            guard.mark_ready(pid, group=pid)
+        guard.mark_trained(guard.take_batch(b, timeout=0.2))
+        slow = create_test_trajectory_group("epoch0_step0_ds0_prompt0")
+        datasource.buffer.append(slow)  # still generating at the step boundary: put back
+        guard.start_step(1)
+
+        assert guard.dispatch_budget(sampler._policy) == 0
+        sampler._trigger_generation(0, step=1, task_set=set(), ds_index=0)
+        await asyncio.sleep(0)
+
+        sampler.agentflow.generate.assert_awaited_once_with(slow.trajectories)
+        assert datasource.fresh == 0
+
+    @pytest.mark.asyncio
+    async def test_groups_restored_from_a_checkpoint_count_against_the_budget(self):
+        """Restored groups are admitted, so the first dispatch stays within capacity."""
+        datasource = self._Datasource()
+        sampler = self._sampler("no-window", datasource)
+        guard = sampler._staleness
+        restored = guard.batch_size  # stale_steps=1: up to stale_steps * B can be saved
+        for i in range(restored):
+            datasource.buffer.append(create_test_trajectory_group(f"epoch0_step3_ds0_prompt{i}"))
+        guard.start_step(4)
+        sampler._admit_restored_groups()
+
+        budget = guard.dispatch_budget(sampler._policy)
+        assert budget == guard.capacity - restored
+        sampler._trigger_generation(budget, step=4, task_set=set(), ds_index=0)
+        await asyncio.sleep(0)
+
+        assert sampler.agentflow.generate.await_count == guard.capacity
+        assert guard.view().untrained == guard.capacity
+        assert guard.take_batch(1, timeout=0) == []  # nothing ready yet, but no StalenessInfeasible
+
+    @pytest.mark.asyncio
+    async def test_put_back_groups_leave_the_whole_budget_for_new_groups(self):
+        datasource = self._Datasource()
+        sampler = self._sampler("no-window", datasource)
+        sampler._staleness.start_step(0)
+        datasource.buffer.append(create_test_trajectory_group("epoch0_step0_ds0_prompt0"))
+
+        sampler._trigger_generation(3, step=0, task_set=set(), ds_index=0)
+        await asyncio.sleep(0)
+
+        assert sampler.agentflow.generate.await_count == 4
+        assert datasource.fresh == 3

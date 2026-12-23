@@ -27,7 +27,7 @@ Controller 不负责实现 Agent、数据源、GPU 资源调度、模型后端�
 | 文件 | 核心对象 | 定位 |
 | --- | --- | --- |
 | `trainer.py` | `Trainer`、`Mode` | 顶层入口和训练流程编排 |
-| `rollout_sampler.py` | `RolloutSampler`、`SlidingWindowStrategy` | 采样协调、评测协同和全异步滑动窗口策略 |
+| `rollout_sampler.py` | `RolloutSampler`、`StalenessGuard`、`WindowPolicy` | 采样协调、评测协同、全异步调度器和滑动窗口策略 |
 | `rollout_manager.py` | `RolloutManager` | Rollout Worker 生命周期管理 |
 | `train_manager.py` | `TrainManager` | Train Worker 生命周期管理 |
 | `teacher_manager.py` | `TeacherManager` | OPD Teacher Worker 生命周期管理 |
@@ -61,8 +61,8 @@ Trainer
                          |-- agentflow（跨包）
                          |-- traj_queue（跨包，由 AgentFlow 持有）
                          |-- data_filter（跨包）
-                         |-- pipeline_buf（跨包，仅全异步）
-                         `-- _strategy（Controller 包内，仅全异步）
+                         |-- _staleness（StalenessGuard，Controller 包内，仅全异步）
+                         `-- _policy（WindowPolicy，Controller 包内，仅全异步）
 ```
 
 这里的"持有"指 Controller 生命周期内的对象引用，而非类继承关系。三个 Manager 之间没有直接依赖，由 `Trainer` 按执行阶段协调。
@@ -181,7 +181,7 @@ TeacherManager 与 TrainManager 使用相似的资源管理方式，但二者生
 - **轨迹聚合**：从 AgentFlow 的 `TrajQueue` 消费按 prompt 聚合完成的轨迹组。
 - **准入过滤**：用 `DataFilter` 判定轨迹组是否进入训练，并汇总采样指标。
 - **评测协同**：评测轮次与训练 rollout 同批派发评测集，把评测轨迹从训练 batch 中分流出来，并聚合上报 `eval/*` 指标。
-- **线程与背压控制**：全异步模式下运行 rollout 与 collector 线程，按 `PipelineBuffer` 水位控制派发额度，并维护 pause / resume / stop 状态。
+- **线程与背压控制**：全异步模式下运行 rollout 与 collector 线程，由 `StalenessGuard` 计算派发额度、选出每步训练的 group，并维护 pause / resume / stop 状态。
 
 `RolloutSampler` 不负责分布式训练 batch 的最终 DP 切分；该步骤由 `Trainer` 调用 data processor 完成。
 
@@ -200,21 +200,21 @@ Trainer 主线程                    rollout 线程                 collector �
      |                                 |                            |
      |                         rollout_loop()                       |
      |                                 |                            |
-     |                    SlidingWindowStrategy                     |
+     |          StalenessGuard.dispatch_budget(WindowPolicy)        |
      |                    计算可派发 group 数                         |
      |                                 |                            |
      |                           AgentFlow tasks                    |
      |                                 |                            |
      |                                 `------> TrajQueue ----------+
      |                                                              |
-     `---------------- async_get() <--- PipelineBuffer <--- 完整轨迹组
+     `-------- take_batch() <--- StalenessGuard <--- 完整轨迹组（mark_ready）
 ```
 
-全异步调度策略由 `create_strategy()` 根据 `fully_async.sliding_window` 创建，并由 `_ThreadSafeStrategy` 串行化跨线程调用：
+全异步调度分两层：`create_strategy()` 根据 `fully_async.sliding_window` 创建无状态的 `WindowPolicy`，决定想派发多少、哪些完成的 group 可以收集；`StalenessGuard` 记录每个 group 的状态、序号和截止版本，把策略给出的派发数截断到不会超出 `fully_async.stale_steps` 的范围，并在每步按截止版本选出要训练的 group。所有状态由 `StalenessGuard` 的一把锁保护。
 
 - `no-window`：按照最大在途容量补充任务。
 - `window-gated`：使用窗口门控限制派发。
-- `windowed-fifo`：按窗口和 FIFO 语义管理序列。
+- `windowed-fifo`：只收集最老未完成序号起的前 `num_prompts_per_step` 个 group。
 
 `RolloutSampler` 同时维护 pause、resume、stop、cleanup 和 fatal error 状态，使后台线程的异常和停止信号能够传递到训练主线程。
 
@@ -228,7 +228,6 @@ Trainer 主线程                    rollout 线程                 collector �
 | `RolloutDataSourceWithBuffer` | `coda.data_factory` | 提供 prompt、cursor 和 unused-prompt buffer 状态 |
 | `AgentFlow` | `coda.agentflow` | 执行 Agent、持有 Router 与 `TrajQueue`、驱动 SGLang 推理并产出轨迹 |
 | `DataFilter` | `coda.data_factory` | 由 `RolloutSampler` 用于过滤轨迹组 |
-| `PipelineBuffer` | `coda.utils` | 连接全异步 rollout 生产线程和训练消费线程 |
 | `eval_utils` | `coda.utils` | 由 `RolloutSampler` 在评测轮次调用，聚合评测轨迹并产出 `eval/*` 指标 |
 | `ReplicaGroup` / `SglangEngine` | `coda.backends` | 承载 SGLang rollout replica 和 Rollout Worker Ray Actor |
 | `MegatronActorWorker` / `MegatronCriticWorker` / `MegatronTeacherWorker` | `coda.backends` | 执行训练与 Teacher 前向 |
@@ -289,7 +288,7 @@ Controller 的入口是 `coda.controller.trainer`。启动后，`Trainer` 先完
 
 ### 全异步流程
 
-当 `fully_async.enable=true` 时，`Trainer` 会启动后台 rollout 线程。rollout 和训练不再严格按一个完整 step 交替，而是通过 `PipelineBuffer` 形成流水线：
+当 `fully_async.enable=true` 时，`Trainer` 会启动后台 rollout 线程。rollout 和训练不再严格按一个完整 step 交替，而是通过 `StalenessGuard` 形成流水线：
 
 ```text
 后台 rollout 线程                         训练主线程
@@ -298,7 +297,7 @@ Controller 的入口是 `coda.controller.trainer`。启动后，`Trainer` 先完
 读取数据源 -> AgentFlow -> TrajQueue           |
        |                                     |
        v                                     |
-收集完整轨迹 -> PipelineBuffer --------------+--> async_get()
+收集完整轨迹 -> StalenessGuard --------------+--> take_batch()
                                              |
                                              v
                                   DP 切分 -> 训练 batch

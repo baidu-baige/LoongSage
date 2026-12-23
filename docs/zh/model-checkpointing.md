@@ -66,7 +66,7 @@ LoongSage 支持两种加载方式，训练启动时会自动选择：
 
 由 `trainer.save_checkpoint` 和 `trainer.save_hf` 两个开关控制，可自由组合；两者都关闭时保存会被跳过。
 
-- **分布式 checkpoint（`save_checkpoint`，默认开启）**：写入 `train_step_{step}/dist_ckpt/`，按 rank 分片存储（Megatron-Core `TorchDist` 格式），含模型 + 优化器 + 调度器 + RNG。是**断点续训的唯一来源**，但与并行拓扑（TP/PP/EP/DP）强绑定，不能直接用于推理部署。在 fully_async 模式下，保存时还会通过 `snapshot_pipeline_buf()` 捕获 pipeline 中尚未消费的在途数据，确保 resume 后不丢失。
+- **分布式 checkpoint（`save_checkpoint`，默认开启）**：写入 `train_step_{step}/dist_ckpt/`，按 rank 分片存储（Megatron-Core `TorchDist` 格式），含模型 + 优化器 + 调度器 + RNG。是**断点续训的唯一来源**，但与并行拓扑（TP/PP/EP/DP）强绑定，不能直接用于推理部署。在 fully_async 模式下，保存时还会通过 `snapshot_trainable_groups()` 记录已就绪、尚未训练的 group（只保留 prompt 级信息），恢复后重新生成；恢复时这些 group 会重新计入 `StalenessGuard`（全异步调度器，见[全异步模式](./fully-async-mode.md)）的派发额度。
 - **HuggingFace 格式（`save_hf`，默认关闭）**：写入 `train_step_{step}/hf_model/`，跨 rank 聚合成完整 `safetensors` 权重 + config + tokenizer。方便离线评估、部署到 vLLM/SGLang 等推理框架、模型分享。**只有权重，不能用于续训**；导出需跨 rank 聚合，比 checkpoint 保存更耗时。
 
 ### 4.4 优化器分片格式：`megatron.optimizer_sharding_type`

@@ -157,6 +157,10 @@ class Trainer:
                 raise ValueError("in fully async mode, rollout.sampler.num_oversample must be 0")
             if self.config.fully_async.stale_steps < 0:
                 raise ValueError(f"fully_async.stale_steps ({self.config.fully_async.stale_steps}) must be >= 0")
+            if not float(self.config.fully_async.stale_steps).is_integer():
+                # Weight versions are integers.
+                raise ValueError(
+                    f"fully_async.stale_steps ({self.config.fully_async.stale_steps}) must be an integer")
 
             # Fully-async mode currently supports only a single data source.
             if len(self.config.data_sources) != 1:
@@ -346,7 +350,11 @@ class Trainer:
                             refs = self.teacher_manager.compute_teacher(refs)
 
                     with timers.inverse_timer("wait"), timers("train"):
-                        ray.get(self.train_manager.async_train(step, refs))
+                        try:
+                            ray.get(self.train_manager.async_train(step, refs))
+                        finally:
+                            # Free the slots even if training failed.
+                            self.rollout_sampler.on_step_trained([g.prompt_id for g in groups])
 
                     with timers("pause_delay"):
                         self.rollout_sampler.pause()
@@ -656,13 +664,13 @@ class Trainer:
         if not save_checkpoint and not save_hf:
             logger.info("save_checkpoint and save_hf are both disabled, not saving anything.")
             return
-        pipeline_groups = []
+        ready_groups = []
         if self.is_fully_async:
             # fully_async supports only one datasource for now
-            pipeline_groups = self.rollout_sampler.snapshot_pipeline_buf()
+            ready_groups = self.rollout_sampler.snapshot_trainable_groups()
         ray.get(self.train_manager.async_save_model(step, checkpoint=save_checkpoint, hf=save_hf))
         for ds in self.datasources:
-            ds.save(step, additional_groups=pipeline_groups)
+            ds.save(step, additional_groups=ready_groups)
 
     def _finalize_training(self) -> None:
         """Drain queued async saves so the last save's tracker write lands on disk.

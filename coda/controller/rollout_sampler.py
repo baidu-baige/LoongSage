@@ -1,13 +1,14 @@
 """ Rollout sampler with multi-data-source support. """
-import abc
 import asyncio
 import logging
 import threading
-from typing import Optional
+import time
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Callable, Optional
+
 from omegaconf import DictConfig
 
-from coda.utils.pipeline_queue import PipelineBuffer
 from coda.agentflow.trajectory_store import Trajectory, TrajectoryGroup, TrajectoryStatus
 from coda.data_factory.data_source import RolloutDataSource, RolloutDataSourceWithBuffer
 from coda.agentflow.agent_flow import AgentFlow
@@ -155,6 +156,8 @@ class RolloutSampler:
         self.timeout = config.rollout.sampler.timeout
         self.metrics = {}
         self.is_fully_async = config.fully_async.enable
+        # Staleness scheduler, fully-async only.
+        self._staleness: Optional[StalenessGuard] = None
 
         if self.is_fully_async:
             # The trainer pulls one whole step per call (fully_async supports a
@@ -176,10 +179,28 @@ class RolloutSampler:
             # Original None. If any thread encounter an error, pass it to trainer via this.
             self._fatal_error: Optional[BaseException] = None
 
-            self.pipeline_buf = PipelineBuffer(is_stopped=self.is_stopped)
+            # The policy picks how much to dispatch; the guard caps it by the stale bound.
+            self._policy: Optional[WindowPolicy] = None
+            self._staleness = StalenessGuard(
+                batch_size=self._groups_per_step,
+                stale_steps=config.fully_async.stale_steps,
+                capacity=self._groups_per_step * (1 + config.fully_async.stale_steps),
+                is_stopped=self.is_stopped,
+            )
 
             # Background thread that continuously scans traj_queue for complete groups
             self._collector_thread = threading.Thread(target=self._collect_groups_loop, daemon=True)
+
+    def _will_collect(self, group: dict) -> bool:
+        """Collection gate. Runs under TrajQueue's lock, so it must not take the guard's lock."""
+        if any(traj.status == TrajectoryStatus.ABORTED or traj.is_eval for traj in group.values()):
+            return False
+        prompt_id = next(iter(group.values())).prompt_id
+        return self._staleness.may_collect(self._policy, prompt_id)
+
+    def on_step_trained(self, prompt_ids) -> None:
+        """Free the step's slots; call even if training failed."""
+        self._staleness.mark_trained(prompt_ids)
 
     def _need_eval(self, step: int) -> bool:
         """Whether this rollout round should co-dispatch eval.
@@ -212,13 +233,19 @@ class RolloutSampler:
         if self.is_fully_async:
             # fully_async runs rollout in a background thread; skip in-round eval
             # to avoid contending with it for the shared inference engine.
-            groups = []
-            for _ in range(self._groups_per_step):
-                item = await self.pipeline_buf.async_get()
-                if item is None:
-                    self._check_error()
-                    break
-                groups.append(item)
+            # Take the batch without letting any group miss its train-by version.
+            groups = self._staleness.take_batch(
+                target=self._groups_per_step,
+                timeout=self.timeout,
+            )
+            if not groups:
+                self._check_error()
+                if self.is_stopped():
+                    return []
+                # Never hand the trainer an empty batch.
+                raise TimeoutError(
+                    f"[staleness] step {step}: no schedulable batch within {self.timeout}s; "
+                    "a group due by its train-by version never became ready")
             self._this_step_traj.extend(t for g in groups for t in g.trajectories)
             return groups
         elif self.config.rollout.sampler.name == "dynamic":
@@ -258,12 +285,14 @@ class RolloutSampler:
 
     def _flush_rollout_metrics(self) -> None:
         """Report accumulated rollout metrics for the current step (fully async only)."""
-        metrics = {'rollout/pipeline_buf_size': self.pipeline_buf.qsize,
+        # Finished groups waiting for the trainer.
+        metrics = {'rollout/ready_groups': self._staleness.size,
                    'rollout/filter_drop': self._dropped_count}
         self._dropped_count = 0
         if self._this_step_traj:
             metrics['rollout/partial_ratio'] = self.calculate_partial_ratio(self._this_step_traj)
             metrics['rollout/partial_span_max'] = self.calculate_max_partial_span(self._this_step_traj)
+            metrics.update(self.calculate_staleness(self._this_step_traj))
             self._this_step_traj = []
 
         if self.metrics.get(self.step):
@@ -275,18 +304,15 @@ class RolloutSampler:
             logger.info("[step %d] rollout metrics: %s", self.step, metrics)
             track(metrics, self.step)
 
-    def snapshot_pipeline_buf(self) -> list[TrajectoryGroup]:
-        """Return a non-destructive snapshot of every completed pipeline group.
-
-        Called by Trainer.save_ckpt (fully_async only) to persist prompts that
-        the trainer has not consumed yet. The pipeline continues to own and
-        serve the original groups after the checkpoint is written.
-        """
-        return self.pipeline_buf.snapshot()
+    def snapshot_trainable_groups(self) -> list[TrajectoryGroup]:
+        """Copy of the ready groups, for Trainer.save_ckpt."""
+        return self._staleness.snapshot_ready()
 
     def resume(self) -> None:
         """Resume rollout loop. Advances step (new weight version)."""
         self.step += 1
+        if self._staleness is not None:
+            self._staleness.start_step(self.step)
         self._run_gate.set()
 
     def stop(self) -> None:
@@ -306,19 +332,19 @@ class RolloutSampler:
         if self._fatal_error:
             raise RuntimeError("Background thread crashed") from self._fatal_error
 
+    def _note_first_version(self, trajectories) -> None:
+        """Report the group's first-token version to the guard."""
+        versions = [t.start_rollout_weight_version for t in trajectories
+                    if t.start_rollout_weight_version is not None and t.start_rollout_weight_version >= 0]
+        if versions:
+            self._staleness.note_first_version(trajectories[0].prompt_id, min(versions))
+
     def _collect_groups_loop(self) -> None:
-        """Background thread: continuously scan traj_queue for complete groups and put them into pipeline_buf.
-
-        This thread runs independently of the rollout_loop. It pops complete groups from traj_queue,
-        applies pre-processing (data filter, metrics), and puts valid groups into pipeline_buf.
-
-        Thread safety: strategy.on_collected() is protected by the lock inside _ThreadSafeStrategy,
-        so calling it directly here is safe without additional synchronization.
-        """
+        """Background thread: move complete, filtered groups from traj_queue to the guard."""
         logger.info("[fully_async] _collect_groups_loop started")
         try:
             while not self._stopped:
-                group = self.traj_queue.wait_for_group(timeout=0.9, will_collect=self._strategy.will_collect)
+                group = self.traj_queue.wait_for_group(timeout=0.9, will_collect=self._will_collect)
                 if group is None:
                     continue
 
@@ -328,24 +354,21 @@ class RolloutSampler:
                 group = self._pre_process(group, self.step)
                 if group is None:
                     self._dropped_count += 1
-                    self._strategy.on_collected(prompt_id)
+                    self._staleness.drop(prompt_id)
                     continue
 
-                ok = self.pipeline_buf.put(group)
-                self._strategy.on_collected(prompt_id)
-                if not ok:
-                    break
+                self._note_first_version(group.trajectories)
+                self._staleness.mark_ready(prompt_id, group)
         except Exception as e:
             self._set_fatal_error(e)
 
     async def rollout_loop(self) -> None:
-        """Continuously generate trajectories; complete groups are collected by _collect_groups_loop.
-
-        Dispatch logic is delegated to a SlidingWindowStrategy instance, making the loop
-        strategy-agnostic. New strategies only need to implement the strategy interface.
-        """
+        """Continuously dispatch groups; _collect_groups_loop collects them."""
         running_tasks: set = set()
-        self._strategy = create_strategy(self.config)
+        self._policy = create_strategy(self.config)
+        # resume() starts every later step.
+        self._staleness.start_step(self.step)
+        self._admit_restored_groups()
 
         logger.info("[fully_async] rollout_loop started at step=%d", self.step)
 
@@ -357,18 +380,15 @@ class RolloutSampler:
                 if self.is_paused():
                     await self._cleanup(running_tasks, self.step, wait=not self.config.rollout.partial)
                     running_tasks = set()
-                    self._strategy.on_reset()
                     self._cleanup_done.set()
 
                     # wait here until resume, and then return true. return false when stop, so break
                     if not self.wait_if_paused():
                         break
 
-                dispatch_count = self._strategy.compute_dispatch_count(self.pipeline_buf.qsize)
-                if dispatch_count > 0:
-                    # fully_async invariant: single data source enforced by Trainer._validate_config
-                    dispatched = self._trigger_generation(dispatch_count, self.step, running_tasks, ds_index=0)
-                    self._strategy.on_dispatched(dispatched)
+                dispatch_count = self._staleness.dispatch_budget(self._policy)
+                # Called even with 0: put-back groups go out regardless. Single data source.
+                self._trigger_generation(dispatch_count, self.step, running_tasks, ds_index=0)
 
                 # Sleep briefly to avoid busy-spinning; the collector thread handles queue draining
                 await asyncio.sleep(1.0)
@@ -380,10 +400,22 @@ class RolloutSampler:
             await self._cleanup(running_tasks, self.step)
             logger.info("[fully_async] rollout_loop exited at step=%d", self.step)
 
+    def _admit_restored_groups(self) -> None:
+        """Admit groups restored from a checkpoint, so the dispatch budget counts them."""
+        for datasource in self.datasources:
+            for group in datasource.buffer:
+                self._staleness.admit(group.prompt_id)
+
     def _trigger_generation(self, num, step, task_set, ds_index: int):
-        """Call agenticflow to generate trajectory from a specific data source."""
+        """Start ``num`` new groups; in fully-async mode put-back groups go out first."""
         datasource = self.datasources[ds_index]
-        traj_groups = datasource.get(num, step)
+        if self._staleness is None:
+            traj_groups = datasource.get(num, step)
+        else:
+            # Put-back groups already hold a slot; admit() ignores them.
+            traj_groups = datasource.get(datasource.get_buffer_length() + num, step)
+            for traj_group in traj_groups:
+                self._staleness.admit(traj_group.prompt_id)
         for traj_group in traj_groups:
             task = asyncio.create_task(self.agentflow.generate(traj_group.trajectories))
             task_set.add(task)
@@ -424,6 +456,24 @@ class RolloutSampler:
             if start != -1:
                 max_span = max(max_span, end - start)
         return max_span
+
+    def calculate_staleness(self, trajectories: list[Trajectory]) -> dict[str, float]:
+        """Staleness = self.step - start_rollout_weight_version; -1 versions counted separately."""
+        spans = [
+            self.step - t.start_rollout_weight_version
+            for t in trajectories
+            if t.start_rollout_weight_version >= 0
+        ]
+        metrics: dict[str, float] = {
+            'rollout/staleness_missing_version': float(len(trajectories) - len(spans)),
+        }
+        if not spans:
+            return metrics
+        metrics['rollout/staleness_max'] = float(max(spans))
+        metrics['rollout/staleness_mean'] = sum(spans) / len(spans)
+        limit = float(self.config.fully_async.stale_steps)
+        metrics['rollout/staleness_over_limit'] = sum(1 for s in spans if s > limit) / len(spans)
+        return metrics
 
     def _stat_metrics(self, traj_group: TrajectoryGroup, step):
         """Accumulate rollout metrics for the given step across multiple trajectory groups.
@@ -632,6 +682,7 @@ class RolloutSampler:
             groups_dict = defaultdict(list)
             complete_groups_by_ds: dict[int, list[TrajectoryGroup]] = defaultdict(list)
             incomplete_count = 0
+            dropped_prompt_ids: set[str] = set()
             for traj in remaining_items:
                 groups_dict[traj.prompt_id].append(traj)
             for prompt_id, trajs in groups_dict.items():
@@ -643,6 +694,7 @@ class RolloutSampler:
                     complete_groups_by_ds[ds_index].append(TrajectoryGroup(prompt_id=prompt_id, trajectories=trajs))
                 else:
                     incomplete_count += len(trajs)
+                    dropped_prompt_ids.add(prompt_id)
                     logger.warning(
                         "[step %d] cleanup: dropping incomplete group %s (%d/%d trajectories)",
                         step, prompt_id, len(trajs), expected_size,
@@ -653,6 +705,9 @@ class RolloutSampler:
                 self.datasources[ds_index].add(complete_groups)
                 restored_group_count += len(complete_groups)
                 restored_count += sum(len(g.trajectories) for g in complete_groups)
+                if self._staleness is not None:
+                    for g in complete_groups:
+                        self._note_first_version(g.trajectories)
             logger.info("[step %d] cleanup: restored %d partial rollout groups (%d trajectories) to buffer",
                         step, restored_group_count, restored_count)
             metrics = {
@@ -660,6 +715,10 @@ class RolloutSampler:
                 'rollout/partial_dropped_incomplete_count': incomplete_count,
             }
             track(metrics, step)
+            # Free the slots of discarded groups only.
+            if self._staleness is not None:
+                for prompt_id in dropped_prompt_ids:
+                    self._staleness.drop(prompt_id)
 
     def _pre_process(self, traj_group: TrajectoryGroup, step) -> TrajectoryGroup | None:
         """Collect metrics for a TrajectoryGroup and apply the data filter.
@@ -678,223 +737,329 @@ class RolloutSampler:
         return processed_traj_group
 
 
-"""
-Sliding window dispatch strategies for fully-async rollout loop.
+# ---------------------------------------------------------------------------
+# Staleness guard for fully-async scheduling.
+#
+# Each group must be trained by train_by = first-token version + stale_steps (before its
+# first token, the current version stands in). Invariant, kept at dispatch and batch take:
+#     for every train-by version d:  groups due by d <= training slots left until d
+# One lock; view() is a snapshot rebuilt under it, readable without the lock.
+# ---------------------------------------------------------------------------
 
-Each strategy controls how many new generation tasks to dispatch per iteration,
-based on its own internal state (sequence tracking, capacity, etc.).
-
-To add a new strategy:
-1. Subclass SlidingWindowStrategy
-2. Decorate it with @register_sliding_window_strategy("your-name")
-
-"""
+PENDING = "pending"  # admitted: generating, or restored and waiting to be re-dispatched
+READY = "ready"  # complete and filtered, waiting for the trainer
+PULLED = "pulled"  # handed to the trainer, not trained yet
 
 
-class SlidingWindowStrategy(abc.ABC):
-    """Interface for sliding window dispatch strategies.
+class StalenessInfeasible(RuntimeError):
+    """Raised when untrained groups no longer fit before their train-by version."""
 
-    Implementations are stateful — they track in-flight sequences or capacity
-    and expose a uniform API consumed by rollout_loop.
 
-    running_count is managed by the base class: incremented on dispatch, decremented on collect.
-    """
+@dataclass(frozen=True)
+class View:
+    """Immutable scheduling snapshot for policies."""
 
-    def __init__(self):
-        self._running_count = 0
+    capacity: int  # B * (1 + stale_steps)
+    remaining: int  # batch slots left in the current step
+    in_flight: int  # admitted, not collected
+    ready: int  # collected, not taken
+    pulled: int  # taken, not trained
+    untrained: int  # in_flight + ready
+    min_uncollected_seq: Optional[int]  # oldest admitted-not-collected sequence
+    next_seq: int  # sequence number the next new group would get
 
-    @abc.abstractmethod
-    def compute_dispatch_count(self, buf_qsize: int) -> int:
-        """Return how many new groups to dispatch this iteration.
 
-        Args:
-            buf_qsize: number of completed items sitting in pipeline buffer.
-        """
+class WindowPolicy:
+    """Stateless dispatch/collection policy."""
 
-    def on_dispatched(self, groups: list[TrajectoryGroup]) -> None:
-        """Called after groups are dispatched. Update internal bookkeeping."""
-        self._running_count += len(groups)
+    def __init__(self, config):
+        batch_size = int(config.data_sources[0].num_prompts_per_step)
+        self.batch_size = batch_size
+        self.capacity = int(batch_size * (1 + float(config.fully_async.stale_steps)))
 
-    def on_collected(self, prompt_id: str) -> None:
-        """Called when a prompt_id has been collected (retired). Update internal state."""
-        self._running_count -= 1
+    def max_dispatch(self, view: View) -> int:
+        """Groups to dispatch now."""
+        return max(0, view.capacity - view.in_flight - view.ready - view.pulled)
 
-    def on_reset(self) -> None:
-        """Reset internal state (called on pause/cleanup)."""
-        self._running_count = 0
+    def may_collect(self, view: View, seq: int) -> bool:
+        """Whether a finished group may be collected."""
+        return True
 
-    def will_collect(self, group: dict[str, Trajectory]) -> bool:
-        """Check whether a complete group should be collected.
 
-        Return True to allow the group to be collected, False to leave it in the traj_queue.
-        Groups containing aborted trajectories are not collectable; failed ones are
-        still collected and handled downstream by the data filter.
+@dataclass
+class Entry:
+    prompt_id: str
+    train_by: int
+    seq: int
+    state: str = PENDING
+    group: object = None
+    first_version: Optional[int] = None  # version of the first token; None = no token yet
 
-        WARNING: This method is called while holding TrajQueue._cond lock, and wrapped
-        by _ThreadSafeStrategy._lock. To avoid deadlock/performance issues:
-        - MUST NOT perform expensive operations (network, IO, sleep, etc.)
-        - MUST NOT hold or access TrajQueue objects or its lock
-        - MUST NOT acquire any additional locks
-        - MUST NOT modify this "group" parameter
-        """
-        return not any(
-            traj.status == TrajectoryStatus.ABORTED
-            for traj in group.values()
+
+class StalenessGuard:
+    """Admission ledger, ready store and batch selection, under one lock."""
+
+    def __init__(
+        self,
+        batch_size: int,
+        stale_steps: int,
+        capacity: int,
+        is_stopped: Callable[[], bool],
+    ):
+        self.batch_size = int(batch_size)
+        self.stale_steps = int(stale_steps)
+        self.capacity = int(capacity)
+        self._is_stopped = is_stopped
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._entries: dict[str, Entry] = {}
+        self._next_seq = 0
+        self._remaining = 0  # slots left in the current step
+        self._now_version = 0
+        self._view_fast = self._build_view_locked()
+
+    # -- introspection -----------------------------------------------------
+
+    @property
+    def size(self) -> int:
+        """Ready groups waiting for the trainer."""
+        return self._view_fast.ready
+
+    def train_by_of(self, prompt_id: str) -> Optional[int]:
+        with self._lock:
+            entry = self._entries.get(prompt_id)
+            return entry.train_by if entry else None
+
+    def view(self) -> View:
+        """Latest snapshot; no lock needed."""
+        return self._view_fast
+
+    def snapshot_ready(self) -> list:
+        """Ready groups, earliest train-by first."""
+        with self._lock:
+            entries = [e for e in self._entries.values() if e.state == READY]
+            entries.sort(key=self._sort_key)
+            return [e.group for e in entries]
+
+    # -- policy gates ------------------------------------------------------
+
+    def dispatch_budget(self, policy: WindowPolicy) -> int:
+        """Policy's request, capped by slots left before now + stale_steps."""
+        view = self.view()
+        want = int(policy.max_dispatch(view))
+        slack = view.remaining + self.stale_steps * self.batch_size - view.untrained
+        return max(0, min(want, slack))
+
+    def may_collect(self, policy: WindowPolicy, prompt_id: str) -> bool:
+        """Lock-free: called under TrajQueue's lock."""
+        return policy.may_collect(self.view(), self._entries[prompt_id].seq)
+
+    # -- step lifecycle ----------------------------------------------------
+
+    def start_step(self, version: int) -> None:
+        """New step: set the version and B free slots."""
+        with self._cond:
+            self._remaining = self.batch_size
+            self._now_version = version
+            for entry in self._entries.values():
+                if entry.first_version is None:
+                    entry.train_by = version + self.stale_steps
+            self._refresh_view_locked()
+            self._cond.notify_all()
+
+    def admit(self, prompt_id: str) -> None:
+        """Register a dispatched group; a re-dispatched one keeps its entry."""
+        with self._cond:
+            if prompt_id in self._entries:
+                return
+            self._entries[prompt_id] = Entry(prompt_id, self._now_version + self.stale_steps, self._next_seq)
+            self._next_seq += 1
+            self._refresh_view_locked()
+
+    def note_first_version(self, prompt_id: str, version: int) -> None:
+        """Fix train-by from the first token's version; only the first call counts."""
+        with self._cond:
+            entry = self._entries.get(prompt_id)
+            if entry is None or entry.first_version is not None:
+                return
+            entry.first_version = version
+            entry.train_by = version + self.stale_steps
+            self._refresh_view_locked()
+            self._cond.notify_all()
+
+    def mark_ready(self, prompt_id: str, group) -> None:
+        with self._cond:
+            entry = self._entries[prompt_id]
+            entry.group = group
+            entry.state = READY
+            self._refresh_view_locked()
+            self._cond.notify_all()
+
+    def drop(self, prompt_id: str) -> None:
+        """Remove a group that will not be trained."""
+        with self._cond:
+            del self._entries[prompt_id]
+            self._refresh_view_locked()
+            self._cond.notify_all()
+
+    def take_batch(self, target: int, timeout: float) -> list:
+        """Wait for ``target`` groups that keep every train-by; [] on timeout or stop."""
+        timeout_at = time.monotonic() + timeout
+        with self._cond:
+            while True:
+                if self._is_stopped():
+                    return []
+                picked = self._try_take_locked(target)
+                if picked is not None:
+                    return [e.group for e in picked]
+                left = timeout_at - time.monotonic()
+                if left <= 0:
+                    return []
+                self._cond.wait(min(left, 1.0))
+
+    def mark_trained(self, prompt_ids) -> None:
+        with self._cond:
+            for pid in prompt_ids:
+                del self._entries[pid]
+            self._refresh_view_locked()
+            self._cond.notify_all()
+
+    # -- internals (lock held) ---------------------------------------------
+
+    def _build_view_locked(self) -> View:
+        pending = ready = pulled = 0
+        min_seq = None
+        for entry in self._entries.values():
+            if entry.state == PENDING:
+                pending += 1
+                if min_seq is None or entry.seq < min_seq:
+                    min_seq = entry.seq
+            elif entry.state == READY:
+                ready += 1
+            elif entry.state == PULLED:
+                pulled += 1
+        return View(
+            capacity=self.capacity,
+            remaining=self._remaining,
+            in_flight=pending,
+            ready=ready,
+            pulled=pulled,
+            untrained=pending + ready,
+            min_uncollected_seq=min_seq,
+            next_seq=self._next_seq,
         )
+
+    def _refresh_view_locked(self) -> None:
+        self._view_fast = self._build_view_locked()
+
+    @staticmethod
+    def _tiebreak(prompt_id: str):
+        """(epoch, prompt index) from ``epoch{e}_step{s}_ds{d}_prompt{n}``: dataset order."""
+        return (
+            int(prompt_id.split("epoch")[1].split("_")[0]),
+            int(prompt_id.split("prompt")[1]),
+        )
+
+    def _sort_key(self, entry: Entry):
+        return (entry.train_by, self._tiebreak(entry.prompt_id))
+
+    def _try_take_locked(self, target: int) -> Optional[list[Entry]]:
+        """Take ``target`` ready groups if no train-by would be missed, else None."""
+        horizon = self.stale_steps + 1
+        counts = [0] * horizon
+        ready: list[Entry] = []
+        for entry in self._entries.values():
+            if entry.state in (PENDING, READY):
+                offset = entry.train_by - self._now_version
+                if offset < 0:
+                    raise StalenessInfeasible(
+                        f"{entry.prompt_id} train_by {entry.train_by} < current version "
+                        f"{self._now_version}"
+                    )
+                counts[offset] += 1
+            if entry.state == READY:
+                ready.append(entry)
+        ready.sort(key=self._sort_key)
+        remaining = self._remaining
+
+        # Already infeasible: waiting cannot fix it.
+        total = 0
+        for o in range(horizon):
+            total += counts[o]
+            slots = remaining + o * self.batch_size
+            if total > slots:
+                raise StalenessInfeasible(
+                    f"step {self._now_version}: {total - slots} more untrained groups "
+                    f"({total}) than training slots ({slots}) before train-by version "
+                    f"{self._now_version + o}")
+
+        if len(ready) < target:
+            return None
+
+        # Earliest train-by first is optimal: if it fails, every choice fails.
+        picked: list[Entry] = ready[:target]
+
+        picked_per_offset = [0] * horizon
+        for entry in picked:
+            picked_per_offset[entry.train_by - self._now_version] += 1
+        total = 0
+        for o in range(horizon):
+            total += counts[o] - picked_per_offset[o]
+            if total > (remaining - target) + o * self.batch_size:
+                return None  # would miss a train-by: wait
+
+        for entry in picked:
+            entry.state = PULLED
+        self._remaining -= target
+        self._refresh_view_locked()
+        return picked
+
+# Window policies. To add one: subclass WindowPolicy, decorate with
+# @register_sliding_window_strategy("name"), select it via fully_async.sliding_window.
 
 
 @register_sliding_window_strategy("no-window")
-class NoWindowStrategy(SlidingWindowStrategy):
-    """Keep total (in-flight + buffered) at or below max_inflight."""
-
-    def __init__(self, config):
-        """Initialize with maximum inflight capacity."""
-        super().__init__()
-        batch_size = int(config.data_sources[0].num_prompts_per_step)
-        stale_steps = config.fully_async.stale_steps
-        self._max_inflight = int(batch_size * (1 + stale_steps))
-
-    def compute_dispatch_count(self, buf_qsize: int) -> int:
-        """Return available slots: max_inflight minus running and buffered."""
-        return max(0, self._max_inflight - self._running_count - buf_qsize)
+class NoWindowPolicy(WindowPolicy):
+    """Capacity only."""
 
 
 @register_sliding_window_strategy("window-gated")
-class WindowGatedStrategy(SlidingWindowStrategy):
-    """Constrain spread between oldest in-flight seq and next dispatch seq."""
+class WindowGatedPolicy(WindowPolicy):
+    """Capacity plus a dispatch window of C sequence numbers."""
 
     def __init__(self, config):
-        """Initialize with window size constraint."""
-        super().__init__()
-        batch_size = int(config.data_sources[0].num_prompts_per_step)
-        stale_steps = config.fully_async.stale_steps
-        self._window_size = int(batch_size * (1 + stale_steps))
-        self._next_seq = 0
-        self._generating_seqs: set[int] = set()
-        self._prompt_to_seq_id: dict[str, int] = {}
+        super().__init__(config)
+        self.window = self.capacity
 
-    def compute_dispatch_count(self, buf_qsize: int) -> int:
-        """Return dispatch count bounded by window spread and capacity."""
-        min_seq = min(self._generating_seqs) if self._generating_seqs else self._next_seq
-        return min(
-            min_seq + self._window_size - self._next_seq,
-            self._window_size - self._running_count - buf_qsize,
-        )
-
-    def on_dispatched(self, groups: list[TrajectoryGroup]) -> None:
-        """Assign sequence numbers to dispatched groups."""
-        super().on_dispatched(groups)
-        for g in groups:
-            self._prompt_to_seq_id[g.prompt_id] = self._next_seq
-            self._generating_seqs.add(self._next_seq)
-            self._next_seq += 1
-
-    def on_collected(self, prompt_id: str) -> None:
-        """Remove collected prompt_id from inflight tracking."""
-        super().on_collected(prompt_id)
-        seq = self._prompt_to_seq_id.pop(prompt_id, None)
-        if seq is not None:
-            self._generating_seqs.discard(seq)
-
-    def on_reset(self) -> None:
-        """Clear all inflight sequence tracking state."""
-        super().on_reset()
-        self._generating_seqs.clear()
-        self._prompt_to_seq_id.clear()
+    def max_dispatch(self, view: View) -> int:
+        capacity = super().max_dispatch(view)
+        anchor = view.min_uncollected_seq
+        if anchor is None:
+            anchor = view.next_seq
+        return max(0, min(capacity, anchor + self.window - view.next_seq))
 
 
 @register_sliding_window_strategy("windowed-fifo")
-class WindowedFifoStrategy(SlidingWindowStrategy):
-    """Capacity-based dispatch (like NoWindow) with window-gated collection ordering."""
+class WindowedFifoPolicy(WindowPolicy):
+    """Capacity; collect only the oldest B sequence numbers."""
 
     def __init__(self, config):
-        super().__init__()
-        batch_size = int(config.data_sources[0].num_prompts_per_step)
-        stale_steps = config.fully_async.stale_steps
-        self._max_inflight = int(batch_size * (1 + stale_steps))
-        self._window_size = batch_size
-        self._next_seq = 0
-        self._generating_seqs: set[int] = set()
-        self._prompt_to_seq_id: dict[str, int] = {}
+        super().__init__(config)
+        self.window = self.batch_size
 
-    def compute_dispatch_count(self, buf_qsize: int) -> int:
-        return max(0, self._max_inflight - self._running_count - buf_qsize)
-
-    def on_dispatched(self, groups: list[TrajectoryGroup]) -> None:
-        super().on_dispatched(groups)
-        for g in groups:
-            self._prompt_to_seq_id[g.prompt_id] = self._next_seq
-            self._generating_seqs.add(self._next_seq)
-            self._next_seq += 1
-
-    def on_collected(self, prompt_id: str) -> None:
-        super().on_collected(prompt_id)
-        seq = self._prompt_to_seq_id.pop(prompt_id, None)
-        if seq is not None:
-            self._generating_seqs.discard(seq)
-
-    def on_reset(self) -> None:
-        super().on_reset()
-        self._generating_seqs.clear()
-        self._prompt_to_seq_id.clear()
-
-    def will_collect(self, group: dict[str, Trajectory]) -> bool:
-        if not super().will_collect(group):
-            return False
-
-        prompt_id = next(iter(group.values())).prompt_id
-        seq = self._prompt_to_seq_id.get(prompt_id)
-        if seq is None:
-            raise RuntimeError(f"group: {prompt_id} is not in window mapping. check execution sequence or lock")
-        if not self._generating_seqs:
+    def may_collect(self, view: View, seq: int) -> bool:
+        anchor = view.min_uncollected_seq
+        if anchor is None:
             return True
-        # NOTE: min(set()) is O(n). And this func is under lock.
-        # Shall performance bottlenecks be observed, consider replacing it with "heapq + lazy_delete".
-        min_inflight_seq = min(self._generating_seqs)
-        return (seq - min_inflight_seq) < self._window_size
+        return (seq - anchor) < self.window
 
 
-class _ThreadSafeStrategy(SlidingWindowStrategy):
-    """Proxy that serializes all method calls with a lock."""
-
-    def __init__(self, inner: SlidingWindowStrategy):
-        """Proxy that serializes all method calls with a lock."""
-        # Skip super().__init__() — we delegate everything to inner
-        self._inner = inner
-        self._lock = threading.Lock()
-
-    def compute_dispatch_count(self, buf_qsize: int) -> int:
-        """Proxy that serializes all method calls with a lock."""
-        with self._lock:
-            return self._inner.compute_dispatch_count(buf_qsize)
-
-    def on_dispatched(self, groups: list[TrajectoryGroup]) -> None:
-        """Proxy that serializes all method calls with a lock."""
-        with self._lock:
-            self._inner.on_dispatched(groups)
-
-    def on_collected(self, prompt_id: str) -> None:
-        """Proxy that serializes all method calls with a lock."""
-        with self._lock:
-            self._inner.on_collected(prompt_id)
-
-    def on_reset(self) -> None:
-        """Proxy that serializes all method calls with a lock."""
-        with self._lock:
-            self._inner.on_reset()
-
-    def will_collect(self, group: dict[str, Trajectory]) -> bool:
-        """Proxy that serializes all method calls with a lock."""
-        with self._lock:
-            return self._inner.will_collect(group)
-
-
-def create_strategy(config) -> SlidingWindowStrategy:
-    """Factory: instantiate a strategy by config name (thread-safe)."""
+def create_strategy(config) -> WindowPolicy:
+    """Factory: instantiate a policy by config name."""
     name = config.fully_async.sliding_window
     if name not in SLIDING_WINDOW_STRATEGY_REGISTRY:
         raise ValueError(
             f"Unknown sliding_window strategy '{name}'. "
             f"Available: {list_sliding_window_strategies()}"
         )
-    return _ThreadSafeStrategy(get_sliding_window_strategy(name)(config))
+    return get_sliding_window_strategy(name)(config)

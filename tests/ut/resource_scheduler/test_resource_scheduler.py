@@ -5,6 +5,12 @@ from omegaconf import OmegaConf
 from coda.resource_scheduler import ResourceScheduler
 
 
+@pytest.fixture(scope="module", autouse=True)
+def gpu_cluster():
+    with patch("ray.cluster_resources", return_value={"CPU": 16, "GPU": 8}):
+        yield
+
+
 def _make_config(
     *,
     colocate: bool = True,
@@ -784,3 +790,61 @@ class TestGetGlooMasterAddress:
 
         with pytest.raises(RuntimeError, match="Failed to get gloo master address"):
             self.scheduler.get_gloo_master_address()
+
+
+def test_npu_bundles_and_actor_resources():
+    cfg = _make_config()
+    with patch("coda.resource_scheduler.resource_scheduler.placement_group") as pg, \
+         patch("coda.resource_scheduler.resource_scheduler.ray") as ray, \
+         patch.object(ResourceScheduler, "_get_bundle_ip_and_gpu", return_value=("127.0.0.1", 4)):
+        ray.cluster_resources.return_value = {"CPU": 16, "NPU": 8}
+        scheduler = ResourceScheduler(cfg)
+    pg.assert_called_once_with([{"CPU": 1, "NPU": 1}], strategy="PACK")
+    actor = MagicMock(__name__="Worker")
+    scheduler.schedule(actor)
+    options = actor.options.call_args.kwargs
+    assert options["resources"] == {"NPU": 0.1}
+    assert "num_gpus" not in options
+
+
+@pytest.mark.parametrize("resources, expected", [
+    ({"CPU": 16}, "GPU"),
+    ({"CPU": 16, "GPU": 8}, "GPU"),
+    ({"CPU": 16, "NPU": 8}, "NPU"),
+])
+def test_accelerator_from_cluster_resources(resources, expected):
+    with patch("ray.cluster_resources", return_value=resources), \
+         patch.object(ResourceScheduler, "create_placement_group"):
+        assert ResourceScheduler(_make_config()).accelerator == expected
+
+
+@pytest.mark.parametrize("device", [None, "cuda", "npu"])
+def test_reject_mixed_cluster_before_placement(device):
+    cfg = _make_config()
+    if device:
+        cfg.rollout.sglang_args = {"device": device}
+    with patch("ray.cluster_resources", return_value={"GPU": 8, "NPU": 16}), \
+         patch.object(ResourceScheduler, "create_placement_group") as create_pg:
+        with pytest.raises(ValueError, match="Mixed GPU and NPU"):
+            ResourceScheduler(cfg)
+        create_pg.assert_not_called()
+
+
+def test_npu_bundles_keep_ray_indices():
+    cfg = _make_config(trainer_gpus_per_node=4)
+    devices = [("localhost", i) for i in (5, 1, 3, 0)]
+    with patch("coda.resource_scheduler.resource_scheduler.placement_group"), \
+         patch("coda.resource_scheduler.resource_scheduler.ray") as ray, \
+         patch.object(ResourceScheduler, "_get_bundle_ip_and_gpu", side_effect=devices):
+        ray.cluster_resources.return_value = {"CPU": 16, "NPU": 8}
+        scheduler = ResourceScheduler(cfg)
+    assert [b["gpu_id"] for b in scheduler.reorder_bundle_list] == [0, 1, 3, 5]
+    engine = MagicMock(__name__="Engine")
+    _, index = scheduler.schedule(engine, num_bundles=2)
+    assert index == 0
+    strategy = engine.options.call_args.kwargs["scheduling_strategy"]
+    assert strategy.placement_group_bundle_index == 3
+    _, index = scheduler.schedule(engine, num_bundles=2)
+    assert index == 2
+    strategy = engine.options.call_args.kwargs["scheduling_strategy"]
+    assert strategy.placement_group_bundle_index == 2

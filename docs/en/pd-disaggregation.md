@@ -22,7 +22,7 @@ rollout:
       num_gpus_per_replica: 4
 ```
 
-When both groups each occupy dedicated nodes, use `num_gpus_per_node: 8` with the matching `num_nodes`, e.g. `prefill.num_nodes: 1` and `decode.num_nodes: 2`.
+When both groups each occupy dedicated nodes, use `num_gpus_per_node: 8` with the matching `num_nodes`, e.g. `prefill.num_nodes: 1` and `decode.num_nodes: 2`. For a complete, runnable 2-node recipe, see [qwen4_35b_a3b/swe_pd_disaggregation_h20_2node](../../conf/qwen4_35b_a3b/swe_pd_disaggregation_h20_2node.yaml): prefill and decode each take one 8-GPU node and share the GPUs with training.
 
 ## 2. Key Parameters
 

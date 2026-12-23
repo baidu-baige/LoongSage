@@ -46,6 +46,7 @@ class SglangEngine(RolloutWorker):
                 "SGLANG_HEALTH_CHECK_TIMEOUT": "300",
 
                 "RAY_EXPERIMENTAL_NOSET_CUDA_VISIBLE_DEVICES": "1",
+                "RAY_EXPERIMENTAL_NOSET_ASCEND_RT_VISIBLE_DEVICES": "1",
             }.items()
         }
         # SGLang refuses its admin routes (weight update, memory release) unless the server has an

@@ -24,6 +24,7 @@ A production-grade, high-efficiency Agentic RL framework for frontier LLMs with 
 <p>
   <a href="https://github.com/baidu-baige/LoongSage/issues/25"><img src="https://img.shields.io/badge/WeChat_Group-07C160?style=for-the-badge&logo=wechat&logoColor=white" alt="Join WeChat Group"></a>
   <a href="https://www.zhihu.com/people/loongsage"><img src="https://img.shields.io/badge/Follow_on_Zhihu-0084FF?style=for-the-badge&logo=zhihu&logoColor=white" alt="Follow on Zhihu"></a>
+  <a href="https://x.com/loongsage"><img src="https://img.shields.io/badge/Follow_on_X-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @loongsage on X"></a>
   <a href="mailto:loongsage@baidu.com"><img src="https://img.shields.io/badge/Email_Us-D14836?style=for-the-badge&logo=maildotru&logoColor=white" alt="Email Us"></a>
 </p>
 
@@ -32,6 +33,7 @@ A production-grade, high-efficiency Agentic RL framework for frontier LLMs with 
 ______________________________________________________________________
 
 **LoongSage** is a post-training reinforcement learning framework for Large Language Models (LLMs), with Ray as the scheduling foundation, Megatron-Core as the training backend, and SGLang as the inference backend. It focuses on: **Training ultra-large models with a minimalist architecture**, **supporting zero-intrusion access for any agent**, **and providing system-level training-inference consistency guarantees.**
+Developed by [Baidu AI Cloud Baige team](https://cloud.baidu.com/product/aihc.html)
 
 ______________________________________________________________________
 
@@ -112,7 +114,7 @@ The following models have been validated with the recipes under [`conf/`](conf/)
 | Qwen3-Coder-30B-A3B-Instruct | [`qwen3_coder_30b_a3b/`](conf/qwen3_coder_30b_a3b/): Claude Code, Codex, OpenCode, mini-SWE | H20 × 2–4 |
 | Qwen3-VL-30B-A3B-Instruct | [`qwen3_vl_30b_a3b/`](conf/qwen3_vl_30b_a3b/): GRPO on geo3k (single image) and MMRB (multi-image) | H20 × 1 |
 | Qwen3.8-27B | [`qwen3.8_27b/`](conf/qwen3.8_27b/): DAPO, mini-SWE | H20 × 1 |
-| Qwen4-35B-A3B | [`qwen4_35b_a3b/`](conf/qwen4_35b_a3b/): DAPO, SWE | H20 × 1 |
+| Qwen4-35B-A3B | [`qwen4_35b_a3b/`](conf/qwen4_35b_a3b/): DAPO, SWE | H20 × 1–2 |
 | StartLux-Decision-v1.1-4B-AutoThink | [`rlcd2/`](conf/rlcd2/): RLCD2 | H20 × 1 |
 
 QAT (`trainer.qat`) currently supports DeepSeek-V4.1 (weight and activation QAT) and ERNIE-5.5-Flash (weight QAT only). Other models train in BF16.

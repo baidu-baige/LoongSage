@@ -473,8 +473,9 @@ class RolloutDataSourceWithBuffer(RolloutDataSource):
         """Persist counters and a snapshot of prompts waiting to be consumed.
 
         The buffer typically holds groups that were already rolled out but were not
-        consumed by the trainer before the checkpoint boundary (e.g. `pipeline_buf`
-        overflow in fully_async mode, or oversampling surplus in dynamic sampling).
+        consumed by the trainer before the checkpoint boundary (e.g. ready groups still
+        waiting in the fully-async staleness scheduler, or oversampling surplus in dynamic
+        sampling).
         Only prompt-level information is preserved — trajectory tokens / log_probs /
         rewards are dropped and will be regenerated after restore.
 

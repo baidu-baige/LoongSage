@@ -43,7 +43,7 @@ Switches that turn on the "rollout runs concurrently with training" pipeline. Se
 | --- | --- | --- | --- |
 | `fully_async.enable` | `false` | Enable the fully-async pipeline (rollout and trainer on disjoint GPU pools). | Requires `colocate: false`, `run_mode: default`, `rollout.sampler.num_oversample: 0`. |
 | `fully_async.sliding_window` | `no-window` | Dispatch / collection strategy for prompt groups. One of `no-window` / `window-gated` / `windowed-fifo`. | See the "sliding-window strategies" section of fully-async-mode.md. |
-| `fully_async.stale_steps` | `0` | Extra pipeline capacity, in units of training step: `capacity = int(B × (1 + stale_steps))`, where `B = num_prompts_per_step`. | `>= 0`, may be fractional. Larger values are more off-policy; pair with IS correction / M2PO / OPSM. |
+| `fully_async.stale_steps` | `0` | Span bound in weight versions: each trajectory is trained at most `stale_steps` versions after its first token; it also sets the pipeline capacity `capacity = B × (1 + stale_steps)`, where `B = num_prompts_per_step`. | <font color="red">**Must be an integer `>= 0`**</font>. Larger values are more off-policy; pair with IS correction / M2PO / OPSM. |
 
 ## 3. Data sources (`data_source` / `data_sources`)
 
