@@ -75,7 +75,7 @@ mooncake 只从环境变量读取 GID index。引擎启动 SGLang 前，会把 `
 
 开启 `trainer.use_rollout_routing_replay` 时，PD 下一条记录的专家路由由两端拼接而成：prefill 返回 prompt 段 `[start_len, prompt_len)`，decode 只返回生成段 `[prompt_len, seqlen - 1)`。Router 会给 decode 请求注入 `routed_experts_start_len`，避免 decode 重复传输 prompt 段。
 
-KV cache 传输只搬运缓存内容，decode 侧没有 prompt 段的路由记录，所以 prompt 段必须来自 prefill。PD 下开启 R3 需要使用打上 `docker/patch/sglang-b7b58a5153.patch` 的 SGLang，仓库的 Dockerfile 构建的镜像已包含这个 patch。
+KV cache 传输只搬运缓存内容，decode 侧没有 prompt 段的路由记录，所以 prompt 段必须来自 prefill。PD 下开启 R3 需要使用打上 `docker/patch/sglang-v1.0.1.patch` 的 SGLang，仓库的 Dockerfile 构建的镜像已包含这个 patch。
 
 回传的 routed expert id 在链路上的编码类型由引擎按模型的专家数自动选择（不超过 256 个专家用 `uint8`，不超过 32768 个用 `int16`，否则用 `int32`），不需要配置。各端在 `meta_info.routed_experts_dtype` 中报告所用类型，Router 按报告的类型解码。
 

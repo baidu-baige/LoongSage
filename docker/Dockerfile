@@ -1,4 +1,4 @@
-FROM lmsysorg/sglang:v1.0.0
+FROM lmsysorg/sglang:v1.0.1
 
 WORKDIR /sgl-workspace
 
@@ -17,6 +17,8 @@ RUN pip install ray[default]==2.55.1 hydra-core==1.3.8
 RUN pip install mlflow-skinny==3.16.0 wandb==0.28.0
 RUN pip install nvidia-resiliency-ext==0.6.0
 RUN pip install "flash-attn-4[cu13]==4.0.0b42"
+# Inkling2's Megatron-Bridge adapter uses Transformers' native Inkling2 configs.
+# Keep the version in the >=5.23,<5.24 range.
 RUN pip install transformers==5.23.0
 
 # for dsv4
@@ -39,22 +41,16 @@ RUN ARCH="$(uname -m)" && case "$ARCH" in \
 RUN git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git && cd Megatron-Bridge && git checkout 17530a274 && pip install --no-deps --no-build-isolation -e .
 RUN git clone https://github.com/NVIDIA/Megatron-LM.git && cd Megatron-LM && git checkout 2ab6361e4 && pip install --no-deps --no-build-isolation -e .
 
-# sglang main b7b58a5153 + upstream qwen4 branch (Qwen4 day-0, 1aa4540dc6).
-# 4d86ea2ea5 is on main only (after b7b58a5153): without it
-# release_memory_occupation(tags=["kv_cache"]) writes into unmapped PLE state
-# pools and fails with CUDA error 700 on the colocated offload path.
-RUN rm -rf sglang && git clone https://github.com/sgl-project/sglang.git && cd sglang && git checkout b7b58a5153 \
-    && git -c user.name=loongsage -c user.email=loongsage@localhost merge --no-ff --no-edit 1aa4540dc6 \
-    && git -c user.name=loongsage -c user.email=loongsage@localhost cherry-pick 4d86ea2ea5 \
-    && cd python && pip install --no-deps --no-build-isolation -e .
+# The v1.0.1 base image already contains the editable SGLang checkout at
+# /sgl-workspace/sglang. Apply the LoongSage adaptations to that checkout below.
 
-# deps the merged sglang tree pins above the v1.0.0 image (sglang is installed with --no-deps)
-RUN pip install sgl-deep-ep==0.1.3 tml-renderers==0.4.2 xgrammar==0.2.9
+# LoongSage needs this version for its Inkling2 Megatron-Bridge adapter.
+RUN pip install sgl-deep-ep==0.1.3.post2 tml-renderers==0.4.2 xgrammar==0.2.9
 
 # loongsage
 RUN git clone https://github.com/baidu-baige/LoongSage.git && cd LoongSage && pip install --no-deps --no-build-isolation -e .
-# patch
-RUN cd /sgl-workspace/sglang && git apply ../LoongSage/docker/patch/sglang-b7b58a5153.patch
+# LoongSage-specific SGLang adaptations
+RUN cd /sgl-workspace/sglang && git apply ../LoongSage/docker/patch/sglang-v1.0.1.patch
 RUN cd /sgl-workspace/Megatron-LM && git apply ../LoongSage/docker/patch/dsv41/megatron-core.patch
 RUN cd /sgl-workspace/Megatron-Bridge && git apply ../LoongSage/docker/patch/dsv41/megatron-bridge.patch
 RUN cd /sgl-workspace/Megatron-Bridge && git apply ../LoongSage/docker/patch/inkling2/megatron-bridge.patch

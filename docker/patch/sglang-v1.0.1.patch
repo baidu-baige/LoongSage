@@ -1,25 +1,8 @@
-diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
-index c3111376ff..9e7095be4a 100644
---- a/python/sglang/srt/configs/model_config.py
-+++ b/python/sglang/srt/configs/model_config.py
-@@ -888,7 +888,11 @@ class ModelConfig:
-         routed_experts_quant_method = quantization_config.get(
-             "routed_experts_quant_method"
-         )
--        self.is_fp4_experts: bool = routed_experts_quant_method == "mxfp4"
-+        # ERNIE-5.5-Flash-Preview marks them with `expert_dtype` instead.
-+        self.is_fp4_experts: bool = (
-+            routed_experts_quant_method == "mxfp4"
-+            or quantization_config.get("expert_dtype") == "mxfp4"
-+        )
-         if self.is_fp4_experts:
-             logger.info("Detected mixed checkpoint layout: routed experts are MXFP4.")
- 
 diff --git a/python/sglang/srt/debug_utils/dumper.py b/python/sglang/srt/debug_utils/dumper.py
-index cc807dd421..643bb832f1 100644
+index 5bdd7b3..1bd09fc 100644
 --- a/python/sglang/srt/debug_utils/dumper.py
 +++ b/python/sglang/srt/debug_utils/dumper.py
-@@ -1819,12 +1819,18 @@ class _SGLangPlugin(_FrameworkPlugin):
+@@ -1840,12 +1840,18 @@ class _SGLangPlugin(_FrameworkPlugin):
  
  
  class _MegatronPlugin(_FrameworkPlugin):
@@ -45,10 +28,10 @@ index cc807dd421..643bb832f1 100644
      @property
      def name(self) -> str:
 diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
-index aa59ce4f22..5a17d71905 100644
+index 3087f46..689ba4e 100644
 --- a/python/sglang/srt/layers/engram.py
 +++ b/python/sglang/srt/layers/engram.py
-@@ -1908,3 +1908,63 @@ def _bcg_engram_embed(
+@@ -2127,3 +2127,63 @@ def _bcg_engram_embed(
      # A replay builds a fresh batch; the capture-time one stages no rows.
      forward_batch = get_tc_piecewise_forward_context().forward_batch
      out.copy_(engram.embed_rows(hash_ids, forward_batch, cp_all_tokens))
@@ -113,7 +96,7 @@ index aa59ce4f22..5a17d71905 100644
 +                param.weight_loader(param, f.get_slice(name))
 +        emb.finish_load(label=f"dummy engram layer {i}")
 diff --git a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
-index 8e11b2a18c..0b7fb8d009 100644
+index 57e6250..1e1b26b 100644
 --- a/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
 +++ b/python/sglang/srt/layers/moe/moe_runner/flashinfer_cutlass.py
 @@ -150,6 +150,11 @@ class FlashInferCutlassMxfp4MoeQuantInfo(MoeQuantInfo):
@@ -128,7 +111,7 @@ index 8e11b2a18c..0b7fb8d009 100644
      # GPT-OSS pads its input hidden dim up to the (pre-padded) loaded weight
      # width and trims the output back. DSv4 leaves this as ``None`` (no pad).
      padded_hidden: Optional[int] = None
-@@ -597,6 +602,8 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
+@@ -602,6 +607,8 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
          swiglu_alpha=quant_info.swiglu_alpha,
          swiglu_beta=quant_info.swiglu_beta,
          swiglu_limit=quant_info.swiglu_limit,
@@ -137,7 +120,7 @@ index 8e11b2a18c..0b7fb8d009 100644
          tp_size=runner_config.moe_tp_size,
          tp_rank=runner_config.moe_tp_rank,
          ep_size=runner_config.moe_ep_size,
-@@ -604,7 +611,9 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
+@@ -609,7 +616,9 @@ def _fused_experts_flashinfer_mxfp4_cutlass(
          use_w4_group_scaling=not use_mxfp8_act_scaling,
          use_mxfp8_act_scaling=use_mxfp8_act_scaling,
          activation_type=(
@@ -149,7 +132,7 @@ index 8e11b2a18c..0b7fb8d009 100644
              else ActivationType.Swiglu
          ),
 diff --git a/python/sglang/srt/layers/quantization/mxfp4_flashinfer_cutlass_moe.py b/python/sglang/srt/layers/quantization/mxfp4_flashinfer_cutlass_moe.py
-index 7a1c5a9512..e22cb0d8b5 100644
+index abce0c7..f903558 100644
 --- a/python/sglang/srt/layers/quantization/mxfp4_flashinfer_cutlass_moe.py
 +++ b/python/sglang/srt/layers/quantization/mxfp4_flashinfer_cutlass_moe.py
 @@ -6,8 +6,10 @@ TRT-LLM implementation.
@@ -163,7 +146,7 @@ index 7a1c5a9512..e22cb0d8b5 100644
  from typing import TYPE_CHECKING
  
  import torch
-@@ -48,6 +50,8 @@ class Mxfp4FlashinferCutlassMoEMethod:
+@@ -87,6 +89,8 @@ class Mxfp4FlashinferCutlassMoEMethod:
          self.prefix = prefix
          self._swiglu_limit_tensor: torch.Tensor | None = None
          self._use_swiglu_step = False
@@ -172,7 +155,7 @@ index 7a1c5a9512..e22cb0d8b5 100644
          self._mxfp4_weight_global_scale_tensor: torch.Tensor | None = None
  
      @property
-@@ -105,19 +109,48 @@ class Mxfp4FlashinferCutlassMoEMethod:
+@@ -144,19 +148,48 @@ class Mxfp4FlashinferCutlassMoEMethod:
          # implements in its SwigluStep variant.
          swiglu_limit = getattr(moe_runner_config, "swiglu_limit", None)
          gemm1_clamp_limit = getattr(moe_runner_config, "gemm1_clamp_limit", None)
@@ -232,7 +215,7 @@ index 7a1c5a9512..e22cb0d8b5 100644
  
          # Register the fused func at runner construction so the FusedOpPool
          # lookup at `MoeRunner.__init__` finds it.
-@@ -134,6 +167,11 @@ class Mxfp4FlashinferCutlassMoEMethod:
+@@ -173,6 +206,11 @@ class Mxfp4FlashinferCutlassMoEMethod:
          return requested_method
  
      def process_weights_after_loading(self, layer: Module) -> None:
@@ -244,28 +227,28 @@ index 7a1c5a9512..e22cb0d8b5 100644
          # Preserve the base FP4 post-load handling.
          self._fp8.process_weights_after_loading(layer)
  
-@@ -221,6 +259,20 @@ class Mxfp4FlashinferCutlassMoEMethod:
-             layer.w2_weight = Parameter(w2_il, requires_grad=False)
-             layer.w13_weight_scale_inv = Parameter(w13_s_il, requires_grad=False)
-             layer.w2_weight_scale_inv = Parameter(w2_s_il, requires_grad=False)
-+            if not self._use_sm90_humming:
-+                # RL hot weight update: the interleaved params have no checkpoint-layout
-+                # loader, so route checkpoint-format tensors through an in-place
-+                # per-expert re-interleave (pointers stay stable for CUDA graphs).
-+                loader = functools.partial(self._hot_update_weight_loader, layer)
-+                for p in (
-+                    layer.w13_weight,
-+                    layer.w2_weight,
-+                    layer.w13_weight_scale_inv,
-+                    layer.w2_weight_scale_inv,
-+                ):
-+                    p.weight_loader = loader
-+                layer._mxfp4_hot_pending = {}
-+                layer._mxfp4_hot_lock = threading.Lock()
+@@ -271,6 +309,20 @@ class Mxfp4FlashinferCutlassMoEMethod:
+                 layer.w2_weight = Parameter(w2_il, requires_grad=False)
+                 layer.w13_weight_scale_inv = Parameter(w13_s_il, requires_grad=False)
+                 layer.w2_weight_scale_inv = Parameter(w2_s_il, requires_grad=False)
++                if not self._use_sm90_humming:
++                    # RL hot weight update: the interleaved params have no checkpoint-layout
++                    # loader, so route checkpoint-format tensors through an in-place
++                    # per-expert re-interleave (pointers stay stable for CUDA graphs).
++                    loader = functools.partial(self._hot_update_weight_loader, layer)
++                    for p in (
++                        layer.w13_weight,
++                        layer.w2_weight,
++                        layer.w13_weight_scale_inv,
++                        layer.w2_weight_scale_inv,
++                    ):
++                        p.weight_loader = loader
++                    layer._mxfp4_hot_pending = {}
++                    layer._mxfp4_hot_lock = threading.Lock()
  
          layer._dsv4_mxfp4_backend = (
              "flashinfer_cutlass_sm120"
-@@ -235,6 +287,88 @@ class Mxfp4FlashinferCutlassMoEMethod:
+@@ -285,6 +337,88 @@ class Mxfp4FlashinferCutlassMoEMethod:
          if not self._use_mxfp8_act_scaling:
              torch.cuda.empty_cache()
  
@@ -354,7 +337,7 @@ index 7a1c5a9512..e22cb0d8b5 100644
      def apply(
          self,
          layer: Module,
-@@ -261,6 +395,8 @@ class Mxfp4FlashinferCutlassMoEMethod:
+@@ -311,6 +445,8 @@ class Mxfp4FlashinferCutlassMoEMethod:
              swiglu_beta=None,
              swiglu_limit=self._swiglu_limit_tensor,
              use_swiglu_step=self._use_swiglu_step,
@@ -364,7 +347,7 @@ index 7a1c5a9512..e22cb0d8b5 100644
          )
          return self.runner.run(dispatch_output, quant_info)
 diff --git a/python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py b/python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py
-index ee867f09cd..cd8f758ba1 100644
+index 5aa374d..0728acd 100644
 --- a/python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py
 +++ b/python/sglang/srt/layers/quantization/mxfp4_flashinfer_trtllm_moe.py
 @@ -1,6 +1,8 @@
@@ -376,7 +359,7 @@ index ee867f09cd..cd8f758ba1 100644
  from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple
  
  import torch
-@@ -162,6 +164,15 @@ class Mxfp4FlashinferTrtllmMoEMethod:
+@@ -163,6 +165,15 @@ class Mxfp4FlashinferTrtllmMoEMethod:
              if swiglu_limit is not None
              else None
          )
@@ -392,7 +375,7 @@ index ee867f09cd..cd8f758ba1 100644
  
      def get_moe_runner_backend(self, layer):
          return MoeRunnerBackend.FLASHINFER_MXFP4
-@@ -237,12 +248,18 @@ class Mxfp4FlashinferTrtllmMoEMethod:
+@@ -238,12 +249,18 @@ class Mxfp4FlashinferTrtllmMoEMethod:
      def process_weights_after_loading(self, layer: Module) -> None:
          from sglang.srt.layers.quantization.utils import reorder_w1w3_to_w3w1
  
@@ -411,7 +394,7 @@ index ee867f09cd..cd8f758ba1 100644
          _pad_intermediate_size(layer)
  
          w13_w, w13_s = reorder_w1w3_to_w3w1(
-@@ -267,61 +284,19 @@ class Mxfp4FlashinferTrtllmMoEMethod:
+@@ -268,61 +285,19 @@ class Mxfp4FlashinferTrtllmMoEMethod:
              w13_scale = w13_scale.to(torch.float8_e8m0fnu)
              w2_scale = w2_scale.to(torch.float8_e8m0fnu)
  
@@ -485,7 +468,7 @@ index ee867f09cd..cd8f758ba1 100644
  
          layer.w13_weight = Parameter(torch.stack(g1_w), requires_grad=False)
          layer.w13_weight_scale_inv = Parameter(
-@@ -339,6 +314,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
+@@ -340,6 +315,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
          )
  
          self._register_static_scale_ones(layer)
@@ -493,7 +476,7 @@ index ee867f09cd..cd8f758ba1 100644
          torch.cuda.empty_cache()
  
          from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-@@ -355,6 +331,111 @@ class Mxfp4FlashinferTrtllmMoEMethod:
+@@ -356,6 +332,111 @@ class Mxfp4FlashinferTrtllmMoEMethod:
              precision=self.flashinfer_mxfp4_moe_precision,
          )
  
@@ -605,11 +588,99 @@ index ee867f09cd..cd8f758ba1 100644
      def _register_static_scale_ones(self, layer: Module) -> None:
          device = layer.w13_weight.device
          for name in (
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 71dd503..377f5c0 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -7052,6 +7052,22 @@ class Scheduler(
+                 and self.decode_offload_manager is not None
+             ):
+                 idle &= len(self.decode_offload_manager.ongoing_offload) == 0
++            if self.disaggregation_mode == DisaggregationMode.PREFILL:
++                # An aborted room is concluded as KVPoll.Failed without waiting for
++                # its buffered chunks, so every request list can be empty while the
++                # transfer worker still has RDMA writes in flight. Offload follows a
++                # 200 from /flush_cache by deregistering those memory regions, which
++                # would either invalidate in-flight work requests or unmap memory
++                # whose MR is still live. _staging_outstanding is the counter the
++                # abort ack itself relies on, so gate on it here too.
++                _kv_mgr = getattr(
++                    self.disagg_prefill_bootstrap_queue, "kv_manager", None
++                )
++                if _kv_mgr is not None and hasattr(_kv_mgr, "_staging_outstanding"):
++                    # .copy() is one C-level call: worker threads mutate this
++                    # defaultdict concurrently, and iterating it directly would hit
++                    # "dictionary changed size during iteration".
++                    idle &= not any(_kv_mgr._staging_outstanding.copy().values())
+ 
+             # HiCache: in-flight async ops (GPU↔Host↔L3) must drain before
+             # destructive operations like attach/detach/flush_cache.
+diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+index c571573..b3587d0 100644
+--- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
++++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
+@@ -278,6 +278,16 @@ class SchedulerBatchResultProcessor:
+             req_to_token_pool=self.req_to_token_pool,
+             start_len=start_len,
+         )
++        if (
++            req.routed_experts is not None
++            and req.routed_experts.dtype != capturer.output_dtype
++        ):
++            # Downcast here rather than at the encoder: this also cuts the
++            # scheduler -> detokenizer hop, and every encoder path downstream
++            # (detokenizer base64, tokenizer_manager tensor path) is dtype
++            # agnostic. The dtype is picked from the model's expert count when
++            # the capturer is built, so no per-request value check is needed.
++            req.routed_experts = req.routed_experts.to(capturer.output_dtype)
+ 
+         expected_rows = max(0, seqlen - 1 - start_len)
+         if (
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index c0eed33..167bcee 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -259,6 +259,9 @@ from sglang.srt.server_args import (
+ from sglang.srt.speculative.spec_decoding_metrics import (
+     populate_spec_info,
+ )
++from sglang.srt.state_capturer.routed_experts_dtype import (
++    resolve_routed_experts_dtype,
++)
+ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+ from sglang.srt.utils import (
+     configure_gc_logging,
+@@ -874,6 +877,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+         self.model_path = get_model().model_path
+         self.served_model_name = get_serving().served_model_name
+         self.model_config = model_config_class.from_server_args(server_args)
++        # Wire dtype of meta_info.routed_experts. Resolved from the model's
++        # expert count so clients decode the blob without knowing the model.
++        self.routed_experts_dtype = (
++            resolve_routed_experts_dtype(
++                getattr(self.model_config.hf_text_config, "num_experts", None),
++            )
++            if get_exec().features.enable_return_routed_experts
++            else "int32"
++        )
+         self.is_generation = self.model_config.is_generation
+         self.is_single_token_read = is_nemotron_decision(self.model_config.hf_config)
+         self.decision_packing_error = (
+@@ -4067,6 +4079,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
+                     if isinstance(val, torch.Tensor):
+                         val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
+                     meta_info["routed_experts"] = val
++                    # Lets the client decode the blob without knowing the model;
++                    # mirrors the capturer's choice (see init_model_config).
++                    meta_info["routed_experts_dtype"] = self.routed_experts_dtype
+             if getattr(recv_obj, "indexer_topk", None):
+                 val = recv_obj.indexer_topk[i]
+                 if val is not None:
 diff --git a/python/sglang/srt/model_loader/loader.py b/python/sglang/srt/model_loader/loader.py
-index 12c6651987..60eb85bb9c 100644
+index cb8a285..2628b8e 100644
 --- a/python/sglang/srt/model_loader/loader.py
 +++ b/python/sglang/srt/model_loader/loader.py
-@@ -1578,6 +1578,13 @@ class DummyModelLoader(BaseModelLoader):
+@@ -1699,6 +1699,13 @@ class DummyModelLoader(BaseModelLoader):
  
              post_load_weights(model)
  
@@ -624,10 +695,10 @@ index 12c6651987..60eb85bb9c 100644
                  quant_method = getattr(module, "quant_method", None)
                  if quant_method is not None:
 diff --git a/python/sglang/srt/model_loader/weight_utils.py b/python/sglang/srt/model_loader/weight_utils.py
-index bf6f566840..012efbff2f 100644
+index 50ad66c..df4397e 100644
 --- a/python/sglang/srt/model_loader/weight_utils.py
 +++ b/python/sglang/srt/model_loader/weight_utils.py
-@@ -2014,6 +2014,18 @@ def initialize_dummy_weights(
+@@ -2093,6 +2093,18 @@ def initialize_dummy_weights(
      the parameter's number of elements and its data type.
      """
      for name, param in model.state_dict().items():
@@ -647,10 +718,10 @@ index bf6f566840..012efbff2f 100644
          # MXFP8 weight scales to 2**-127.
          if name.endswith("weight_scale_inv") and param.dtype == torch.uint8:
 diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
-index c29ff011a6..ae9d9abe24 100644
+index 9d1ea9a..d8400b9 100644
 --- a/python/sglang/srt/models/deepseek_v4.py
 +++ b/python/sglang/srt/models/deepseek_v4.py
-@@ -5992,6 +5992,16 @@ class DeepseekV4ForCausalLM(
+@@ -6103,6 +6103,16 @@ class DeepseekV4ForCausalLM(
                  f"Some weights are not initialized from checkpoints: {unloaded_params}"
              )
  
@@ -668,10 +739,10 @@ index c29ff011a6..ae9d9abe24 100644
  
          if not is_nextn:
 diff --git a/python/sglang/srt/models/ernie55.py b/python/sglang/srt/models/ernie55.py
-index acb45363b1..788ee9d459 100644
+index 74426d1..b57d293 100644
 --- a/python/sglang/srt/models/ernie55.py
 +++ b/python/sglang/srt/models/ernie55.py
-@@ -1046,6 +1046,10 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
+@@ -1178,6 +1178,10 @@ class Ernie5_5_MoeForCausalLM(nn.Module):
          DeepseekV2WeightLoaderMixin.post_load_weights(self)
          for layer in self.model.layers[self.start_layer : self.end_layer]:
              layer.self_attn.postmix.fold()
@@ -683,15 +754,15 @@ index acb45363b1..788ee9d459 100644
  
  # wo_a's fp8 block edge, as fp8_einsum's recipe=(1, 128, 128) reads it.
 diff --git a/python/sglang/srt/models/inkling2.py b/python/sglang/srt/models/inkling2.py
-index f49892c4e1..aff5a40be5 100644
+index 16f54c5..3cbc7fd 100644
 --- a/python/sglang/srt/models/inkling2.py
 +++ b/python/sglang/srt/models/inkling2.py
 @@ -1,3 +1,4 @@
 +import contextlib
+ import math
  from array import array
- from collections.abc import Iterable
- 
-@@ -49,6 +50,7 @@ from sglang.srt.models.inkling_common.inkling2_norm import RMSNorm
+ from collections.abc import Collection, Iterable
+@@ -60,6 +61,7 @@ from sglang.srt.models.inkling_common.inkling2_norm import RMSNorm
  from sglang.srt.models.inkling_common.inkling2_sconv import ShortConvolution
  from sglang.srt.models.inkling_common.sconv import SconvType
  from sglang.srt.multimodal.modality import Modality
@@ -699,7 +770,7 @@ index f49892c4e1..aff5a40be5 100644
  from sglang.srt.runtime_context import (
      get_disagg,
      get_exec,
-@@ -659,16 +661,31 @@ class Inkling2ForConditionalGeneration(nn.Module):
+@@ -947,16 +949,31 @@ class Inkling2ForConditionalGeneration(nn.Module):
          return loaded
  
      def post_load_weights(self) -> None:
@@ -736,10 +807,10 @@ index f49892c4e1..aff5a40be5 100644
                  module.scale_queries()
              elif isinstance(module, Inkling2CausalLLM):
 diff --git a/python/sglang/srt/models/qwen4_exp.py b/python/sglang/srt/models/qwen4_exp.py
-index 120b9b5e8a..3bd6f2a52a 100644
+index 914e31d..049f905 100644
 --- a/python/sglang/srt/models/qwen4_exp.py
 +++ b/python/sglang/srt/models/qwen4_exp.py
-@@ -3025,12 +3025,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
+@@ -3096,12 +3096,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                  f"{skipped_visual_count} visual weights"
              )
  
@@ -765,103 +836,16 @@ index 120b9b5e8a..3bd6f2a52a 100644
      def precompile_kernels_after_loading(self) -> None:
          from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
  
-diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
-index 1f7dc327f3..5c12949085 100644
---- a/python/sglang/srt/managers/scheduler.py
-+++ b/python/sglang/srt/managers/scheduler.py
-@@ -6412,6 +6412,22 @@ class Scheduler(
-                 and self.decode_offload_manager is not None
-             ):
-                 idle &= len(self.decode_offload_manager.ongoing_offload) == 0
-+            if self.disaggregation_mode == DisaggregationMode.PREFILL:
-+                # An aborted room is concluded as KVPoll.Failed without waiting for
-+                # its buffered chunks, so every request list can be empty while the
-+                # transfer worker still has RDMA writes in flight. Offload follows a
-+                # 200 from /flush_cache by deregistering those memory regions, which
-+                # would either invalidate in-flight work requests or unmap memory
-+                # whose MR is still live. _staging_outstanding is the counter the
-+                # abort ack itself relies on, so gate on it here too.
-+                _kv_mgr = getattr(
-+                    self.disagg_prefill_bootstrap_queue, "kv_manager", None
-+                )
-+                if _kv_mgr is not None and hasattr(_kv_mgr, "_staging_outstanding"):
-+                    # .copy() is one C-level call: worker threads mutate this
-+                    # defaultdict concurrently, and iterating it directly would hit
-+                    # "dictionary changed size during iteration".
-+                    idle &= not any(_kv_mgr._staging_outstanding.copy().values())
- 
-             # HiCache: in-flight async ops (GPU↔Host↔L3) must drain before
-             # destructive operations like attach/detach/flush_cache.
-diff --git a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-index 86f01d0253..04bfa90b29 100644
---- a/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-+++ b/python/sglang/srt/managers/scheduler_components/batch_result_processor.py
-@@ -237,6 +237,16 @@ class SchedulerBatchResultProcessor:
-             req_to_token_pool=self.req_to_token_pool,
-             start_len=start_len,
-         )
-+        if (
-+            req.routed_experts is not None
-+            and req.routed_experts.dtype != capturer.output_dtype
-+        ):
-+            # Downcast here rather than at the encoder: this also cuts the
-+            # scheduler -> detokenizer hop, and every encoder path downstream
-+            # (detokenizer base64, tokenizer_manager tensor path) is dtype
-+            # agnostic. The dtype is picked from the model's expert count when
-+            # the capturer is built, so no per-request value check is needed.
-+            req.routed_experts = req.routed_experts.to(capturer.output_dtype)
- 
-         expected_rows = max(0, seqlen - 1 - start_len)
-         if (
-diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
-index 82a03c132a..92893d5752 100644
---- a/python/sglang/srt/managers/tokenizer_manager.py
-+++ b/python/sglang/srt/managers/tokenizer_manager.py
-@@ -219,6 +219,9 @@ from sglang.srt.server_args import (
- from sglang.srt.speculative.spec_decoding_metrics import (
-     populate_spec_info,
- )
-+from sglang.srt.state_capturer.routed_experts_dtype import (
-+    resolve_routed_experts_dtype,
-+)
- from sglang.srt.utils import (
-     configure_gc_logging,
-     freeze_gc,
-@@ -773,6 +776,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
-         self.model_path = get_model().model_path
-         self.served_model_name = get_serving().served_model_name
-         self.model_config = model_config_class.from_server_args(server_args)
-+        # Wire dtype of meta_info.routed_experts. Resolved from the model's
-+        # expert count so clients decode the blob without knowing the model.
-+        self.routed_experts_dtype = (
-+            resolve_routed_experts_dtype(
-+                getattr(self.model_config.hf_text_config, "num_experts", None),
-+            )
-+            if get_exec().features.enable_return_routed_experts
-+            else "int32"
-+        )
-         self.is_generation = self.model_config.is_generation
-         self.context_len = self.model_config.context_len
-         self.max_req_input_len = None  # Will be set later in engine.py
-@@ -3305,6 +3317,9 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
-                     if isinstance(val, torch.Tensor):
-                         val = pybase64.b64encode(val.numpy().tobytes()).decode("utf-8")
-                     meta_info["routed_experts"] = val
-+                    # Lets the client decode the blob without knowing the model;
-+                    # mirrors the capturer's choice (see init_model_config).
-+                    meta_info["routed_experts_dtype"] = self.routed_experts_dtype
-             if getattr(recv_obj, "indexer_topk", None):
-                 val = recv_obj.indexer_topk[i]
-                 if val is not None:
 diff --git a/python/sglang/srt/state_capturer/routed_experts.py b/python/sglang/srt/state_capturer/routed_experts.py
-index fb2374343a..2c60b51768 100644
+index fb07152..3722aca 100644
 --- a/python/sglang/srt/state_capturer/routed_experts.py
 +++ b/python/sglang/srt/state_capturer/routed_experts.py
-@@ -27,11 +27,14 @@ from sglang.srt.runtime_context import (
+@@ -28,12 +28,15 @@ from sglang.srt.runtime_context import (
      is_scheduler_io_rank,
  )
  from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
 +from sglang.srt.state_capturer.routed_experts_dtype import resolve_routed_experts_dtype
+ from sglang.srt.utils.common import ceil_align
  from sglang.srt.utils.device import async_d2h
  
  # Key of the routed-expert rows in the tensor dicts pipeline stages exchange.
@@ -872,7 +856,7 @@ index fb2374343a..2c60b51768 100644
  
  def _is_scattered_a2a_backend() -> bool:
      """Return whether routed tokens are scattered across attention-TP ranks."""
-@@ -66,6 +69,14 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
+@@ -69,6 +72,14 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
      ) -> Optional["RoutedExpertsCapturer"]:
          if not get_exec().features.enable_return_routed_experts:
              return None
@@ -884,28 +868,28 @@ index fb2374343a..2c60b51768 100644
 +                getattr(model_config.hf_text_config, "num_experts", None),
 +            )
 +        ]
-         # The loader attaches this to every entry model, including wrappers.
-         # Size from the owner, independent of which runner is currently active.
-         num_fused_shared_experts = model.shared_experts_config.num_fused_shared_experts
-@@ -77,6 +88,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
-             stage_start_layer=stage_start_layer,
+         # Created inside the served model's scope: its own layout.
+         num_shared_columns = current_shared_experts().num_captured_shared_columns
+         return RoutedExpertsCapturer(
+@@ -80,6 +91,7 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
              stage_end_layer=stage_end_layer,
              device=device,
+             max_decode_tokens=max_decode_tokens,
 +            output_dtype=output_dtype,
          )
  
      def __init__(
-@@ -88,7 +100,9 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
-         stage_start_layer: int,
+@@ -92,7 +104,9 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
          stage_end_layer: int,
          device: str,
+         max_decode_tokens: int = 0,
 +        output_dtype: torch.dtype = torch.int32,
      ):
 +        self.output_dtype = output_dtype
-         self.num_fused_shared_experts = num_fused_shared_experts
+         # Shared-expert columns of a captured row, after the routed ones.
+         self.num_shared_columns = num_shared_columns
          # Global ids [start, end) of this pipeline stage's layers; the whole
-         # model without PP.
-@@ -278,14 +292,16 @@ def destroy_global_experts_capturer():
+@@ -286,14 +300,16 @@ def destroy_global_experts_capturer():
  
  
  def extract_routed_experts_from_meta_info(data):
@@ -928,7 +912,7 @@ index fb2374343a..2c60b51768 100644
  def disable_routed_experts_capture_for_draft(model: Any) -> None:
 diff --git a/python/sglang/srt/state_capturer/routed_experts_dtype.py b/python/sglang/srt/state_capturer/routed_experts_dtype.py
 new file mode 100644
-index 0000000000..91030739d1
+index 0000000..9103073
 --- /dev/null
 +++ b/python/sglang/srt/state_capturer/routed_experts_dtype.py
 @@ -0,0 +1,35 @@

@@ -416,7 +416,7 @@ def _decode_response_r3(
         raise RuntimeError(
             "[r3] PD prefill response carries no meta_info.routed_experts; "
             "R3 under PD requires the SGLang build with "
-            "docker/patch/sglang-b7b58a5153.patch applied"
+            "docker/patch/sglang-v1.0.1.patch applied"
         )
     prefill_rows = meta.get("prompt_tokens", 0) - routed_experts_start_len
     parts = [
