@@ -168,6 +168,9 @@ class RolloutManager:
         Args:
             tags: Memory tags to onload (e.g., weights, kv_cache).
         """
+        if self.is_pd_disaggregated:
+            # decode first: it must re-register KV memory before prefill.
+            return self._staged_memory_op("onload", tags, tuple(reversed(PD_WORKER_TYPES)))
         handles = []
         for g in self.replica_groups:
             handles.extend(g.onload(tags))
