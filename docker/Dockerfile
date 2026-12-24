@@ -24,7 +24,7 @@ RUN pip install transformers==5.23.0
 # for dsv4
 RUN pip install --no-build-isolation git+https://github.com/Dao-AILab/fast-hadamard-transform.git@v1.1.0.post2
 # for qwen3.8
-RUN pip install flash-linear-attention==0.5.2
+RUN pip install flash-linear-attention==0.6.2
 # for qwen-vl
 RUN pip install qwen-vl-utils==0.0.14
 
@@ -40,12 +40,6 @@ RUN ARCH="$(uname -m)" && case "$ARCH" in \
 # git
 RUN git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git && cd Megatron-Bridge && git checkout 17530a274 && pip install --no-deps --no-build-isolation -e .
 RUN git clone https://github.com/NVIDIA/Megatron-LM.git && cd Megatron-LM && git checkout 2ab6361e4 && pip install --no-deps --no-build-isolation -e .
-
-# The v1.0.1 base image already contains the editable SGLang checkout at
-# /sgl-workspace/sglang. Apply the LoongSage adaptations to that checkout below.
-
-# LoongSage needs this version for its Inkling2 Megatron-Bridge adapter.
-RUN pip install sgl-deep-ep==0.1.3.post2 tml-renderers==0.4.2 xgrammar==0.2.9
 
 # loongsage
 RUN git clone https://github.com/baidu-baige/LoongSage.git && cd LoongSage && pip install --no-deps --no-build-isolation -e .
