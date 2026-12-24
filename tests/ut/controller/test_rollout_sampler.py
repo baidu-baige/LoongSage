@@ -416,7 +416,7 @@ class TestStatMetrics:
         for traj, (verify, accepted, correct, proposed) in zip(
             group.trajectories, [(100, 400, 270, 300), (10, 10, 0, 30)]
         ):
-            traj.spec_verify_ct = verify
+            traj.spec_verify_count = verify
             traj.spec_accepted_tokens = accepted
             traj.spec_correct_drafts = correct
             traj.spec_proposed_drafts = proposed

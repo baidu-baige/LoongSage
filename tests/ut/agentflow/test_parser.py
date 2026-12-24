@@ -1299,7 +1299,7 @@ def test_update_trajectory_sums_speculative_counters() -> None:
     turn({"completion_tokens": 5})
 
     stored = parser.trajectory_store.get(["traj-spec"])["traj-spec"][-1]
-    assert stored.spec_verify_ct == 14
+    assert stored.spec_verify_count == 14
     assert stored.spec_accepted_tokens == 38
     assert stored.spec_correct_drafts == 21
     assert stored.spec_proposed_drafts == 42

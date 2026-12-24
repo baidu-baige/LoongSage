@@ -391,8 +391,8 @@ class Trajectory(PydanticModel):
     # Speculative decoding counters summed over this trajectory's LLM turns, from SGLang
     # meta_info. Only turns that ran verify steps contribute; all stay 0 without speculative
     # decoding. spec_accepted_tokens is those turns' completion_tokens, so
-    # accepted / verify_ct is SGLang's accept length (bonus token included).
-    spec_verify_ct: int = 0
+    # accepted / verify_count is SGLang's accept length (bonus token included).
+    spec_verify_count: int = 0
     spec_accepted_tokens: int = 0
     spec_correct_drafts: int = 0
     spec_proposed_drafts: int = 0
