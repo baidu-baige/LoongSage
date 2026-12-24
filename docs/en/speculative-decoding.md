@@ -7,61 +7,49 @@ train or update that draft. Draft/MTP joint training is tracked separately
 
 ## Enable
 
+Speculative decoding uses SGLang's own `speculative_*` `ServerArgs` fields, set in
+`rollout.sglang_args` like any other SGLang argument. SGLang validates them at
+startup. With no `speculative_*` field (the default) rollout runs without
+speculative decoding.
+
 ```yaml
-speculative:
-  rollout:
-    enable: true
-    apply_to: auto   # auto|regular|decode; auto = regular, or decode in PD mode
-    algorithm: eagle3
-    draft_model_path: /path/to/draft
-    num_steps: 3
-    eagle_topk: 1
-    num_draft_tokens: 4
+rollout:
+  sglang_args:
+    speculative_algorithm: EAGLE3   # EAGLE|EAGLE3|NEXTN|STANDALONE|NGRAM|DFLASH|DSPARK|UNO
+    speculative_draft_model_path: /path/to/draft
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4   # num_steps + 1 when eagle_topk=1
 ```
 
-Speculative decoding is built into the rollout path; there is no
-`rollout.extensions` plugin list. `speculative.rollout.enable: false` (the
-default) leaves behavior identical to main.
+`speculative_*` keys are not in `conf/default.yaml`, so a command-line override
+needs `+`, e.g. `+rollout.sglang_args.speculative_algorithm=NEXTN`.
 
-## Supported algorithms
-
-`algorithm` is lower-case and maps to the SGLang enum:
-
-| Config | SGLang |
-| --- | --- |
-| `eagle` | `EAGLE` |
-| `eagle3` | `EAGLE3` |
-| `nextn` | `NEXTN` |
-| `standalone` | `STANDALONE` |
-| `ngram` | `NGRAM` |
-| `dflash` | `DFLASH` |
-| `dspark` | `DSPARK` |
-| `uno` | `UNO` |
-
-`draft_model_path` is required for eagle/eagle3/standalone/dflash. `dspark`
-may omit it when the target checkpoint bundles the draft. `nextn` may use MTP
-weights inside the target checkpoint; `ngram` needs no draft path. `uno`
-requires `options.uno_lora_path`.
+`NEXTN` drafts with the MTP layers inside the target checkpoint and needs no
+draft path. EAGLE, EAGLE3 and STANDALONE need `speculative_draft_model_path`.
+Other algorithm-specific fields (e.g. `uno_lora_path` for UNO) are also plain
+SGLang fields. See `sglang.srt.server_args.ServerArgs` for the full list.
 
 ## Draft load format
 
 `conf/default.yaml` defaults to `rollout.sglang_args.load_format: dummy` because
 the trainer pushes target weights later. The draft is **not** synced in P1, so
-it must load real weights from its checkpoint. `draft_load_format` defaults to
-`null`: when the target uses `dummy`, the built-in overlay forces
-`speculative_draft_load_format: auto`; otherwise SGLang reuses the target load
-format. An explicit `draft_load_format: dummy` is rejected at startup.
+it must load real weights from its checkpoint, but SGLang gives an unset
+`speculative_draft_load_format` the target's load format. LoongSage therefore
+sets `speculative_draft_load_format: auto` on every replica that has a
+`speculative_algorithm` other than `NGRAM`, loads the target with `dummy`, and
+leaves `speculative_draft_load_format` unset. An explicit value is kept.
 
 ## PD disaggregation
 
-- Regular mode: speculative decoding is enabled on the regular replica.
-- PD mode: `apply_to: auto` selects the decode replica as the speculative
-  target. SGLang's EAGLE-family PD handoff requires the same speculative flags
-  on prefill to emit draft seed metadata and hidden states, so the full
-  speculative overlay is applied to both prefill and decode. `ngram` needs no
-  draft handoff and is applied to decode only.
-- `apply_to` can be set explicitly to `regular` or `decode`; `prefill` is not
-  a valid target.
+`rollout.sglang_args` applies to every replica, and
+`rollout.sglang_replicas.<role>.sglang_args` overrides it for one role.
+
+- EAGLE-family algorithms: SGLang's PD handoff needs the same speculative
+  flags on prefill (to emit draft seed metadata and hidden states) and on
+  decode, so set them in `rollout.sglang_args`.
+- `NGRAM` has no draft handoff; set it in
+  `rollout.sglang_replicas.decode.sglang_args` only.
 
 ## Metrics
 
@@ -92,4 +80,4 @@ steps counts once, in the step it finishes.
   policy drifts; joint draft training is issue #105.
 - Combinations with R3 (`trainer.use_rollout_routing_replay`), multimodal and
   QAT have not been validated.
-- Per-replica different algorithms are not supported in P1.
+- Different algorithms on different replicas have not been validated.

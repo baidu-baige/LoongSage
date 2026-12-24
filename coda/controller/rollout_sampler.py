@@ -43,8 +43,8 @@ def _ds_bucket() -> dict:
         "group_total": 0,
         "group_all_correct": 0,
         "group_all_wrong": 0,
-        # Speculative decoding counters summed over trajectories (ratios of sums, not
-        # means of per-request ratios, so long requests weigh by their verify steps).
+        # Speculative decoding counters, summed so spec_* are ratios of sums, weighting
+        # requests by verify steps.
         "spec_verify_count": 0,
         "spec_accepted_tokens": 0,
         "spec_correct_drafts": 0,

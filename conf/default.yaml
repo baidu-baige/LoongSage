@@ -97,23 +97,6 @@ multimodal:
   enable: false
   modalities: [image]     # only image is implemented; video / audio are reserved
 
-# Speculative decoding rollout acceleration (P1). Draft/MTP joint training is
-# tracked in issue #105; P1 keeps the draft frozen and only updates the target.
-speculative:
-  rollout:
-    enable: false
-    apply_to: auto           # auto|regular|decode; auto = regular, or decode target in PD mode
-    algorithm: null          # eagle|eagle3|nextn|standalone|ngram|dflash|dspark|uno
-    draft_model_path: null   # required for eagle/eagle3/standalone/dflash
-    draft_model_revision: null
-    # null = SGLang inherits the target load_format, except that a dummy target
-    # load forces auto: the draft is not synced in P1, so it must load real weights.
-    draft_load_format: null
-    num_steps: null
-    eagle_topk: null
-    num_draft_tokens: null
-    options: {}              # other speculative_* SGLang ServerArgs fields
-
 rollout:
   partial: false
   mask_offpolicy_in_partial_rollout: false
@@ -124,7 +107,9 @@ rollout:
   env_vars:
     # Idle keep-alive (s) of SGLang's HTTP server; checked against rollout_client_keepalive_seconds.
     SGLANG_TIMEOUT_KEEP_ALIVE: "30"
-  sglang_args:                # Dict of SGLang ``ServerArgs`` fields.
+  # Dict of SGLang `ServerArgs` fields. Speculative decoding is enabled with SGLang's
+  # speculative_* fields here or in a replica's sglang_args; see docs/en/speculative-decoding.md.
+  sglang_args:
     mem_fraction_static: 0.8
     disable_cuda_graph: true
     disable_custom_all_reduce: true

@@ -138,27 +138,14 @@ Controls the SGLang inference cluster, the sampler, filters and eval.
 | `sglang_replicas.decode.num_gpus_per_replica` | `8` | GPUs per decode replica. |  |
 | `sglang_replicas.decode.sglang_args` | `{disable_cuda_graph: false}` | Overrides `rollout.sglang_args` for the decode replica (decode usually wants CUDA graph on). | Only affects the decode replica. |
 
-#### Speculative rollout (`speculative.rollout`)
+#### Speculative rollout
 
-Built-in P1 speculative decoding: activate with `speculative.rollout.enable: true`.
-P1 is serving-only: the draft stays frozen and only the target model is updated.
-
-| Field | Default | Description | Constraints |
-| --- | --- | --- | --- |
-| `speculative.rollout.enable` | `false` | Enable built-in speculative decoding. | No generic extension point. |
-| `speculative.rollout.apply_to` | `auto` | Speculative target replica: `auto`, `regular`, `decode`. | `auto` = regular, or decode target in PD mode; in PD mode prefill receives the same flags (except ngram). |
-| `speculative.rollout.algorithm` | `null` | `eagle`, `eagle3`, `nextn`, `standalone`, `ngram`, `dflash`, `dspark`, `uno`. | Required when enable=true. |
-| `speculative.rollout.draft_model_path` | `null` | Draft checkpoint path. | Required for eagle/eagle3/standalone/dflash; optional for dspark when the target checkpoint bundles the draft, and for nextn/ngram. |
-| `speculative.rollout.draft_load_format` | `null` | Draft load format. | `null` reuses the target load format, but a `dummy` target forces `auto`; explicit `dummy` is rejected. |
-| `speculative.rollout.num_steps` / `eagle_topk` / `num_draft_tokens` | `null` | SGLang speculative knobs. | Positive when set. |
-| `speculative.rollout.options` | `{}` | Other `speculative_*` SGLang `ServerArgs` fields. | Unknown keys are rejected. |
-
-With PD disaggregation, `apply_to=auto` selects decode as the speculative target.
-SGLang's EAGLE-family PD handoff requires matching speculative flags on prefill to
-emit draft seed metadata/hidden states, so non-ngram algorithms apply the full
-speculative overlay to prefill as well; `ngram` is applied to decode only.
-Acceptance metrics (`rollout/spec_*`) come from per-request `meta_info`; see
-[Speculative Decoding](speculative-decoding.md).
+Speculative decoding has no dedicated config section. Set SGLang's
+`speculative_*` fields in `rollout.sglang_args` (or a replica's `sglang_args`;
+add `+` on the command line). When the target loads with `dummy`, LoongSage sets
+`speculative_draft_load_format: auto` so the frozen draft loads real weights.
+See [Speculative Decoding](speculative-decoding.md) for algorithms, PD
+disaggregation and the `rollout/spec_*` metrics.
 
 ### 4.3 sampler / filter / eval
 

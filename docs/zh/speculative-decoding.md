@@ -6,56 +6,45 @@ P1 把投机解码实现为内建的 **serving-only** rollout 能力：SGLang �
 
 ## 启用
 
+投机解码直接使用 SGLang 自己的 `speculative_*` `ServerArgs` 字段，和其他 SGLang
+参数一样写在 `rollout.sglang_args` 里，由 SGLang 在启动时校验。默认没有任何
+`speculative_*` 字段，rollout 不开投机解码。
+
 ```yaml
-speculative:
-  rollout:
-    enable: true
-    apply_to: auto   # auto|regular|decode；auto = regular，PD 模式为 decode
-    algorithm: eagle3
-    draft_model_path: /path/to/draft
-    num_steps: 3
-    eagle_topk: 1
-    num_draft_tokens: 4
+rollout:
+  sglang_args:
+    speculative_algorithm: EAGLE3   # EAGLE|EAGLE3|NEXTN|STANDALONE|NGRAM|DFLASH|DSPARK|UNO
+    speculative_draft_model_path: /path/to/draft
+    speculative_num_steps: 3
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 4   # eagle_topk=1 时为 num_steps + 1
 ```
 
-投机解码内建在 rollout 路径中，没有 `rollout.extensions` 插件列表。默认
-`speculative.rollout.enable: false`，行为与 main 完全一致。
+`conf/default.yaml` 里没有 `speculative_*` 字段，命令行覆盖时要加 `+`，例如
+`+rollout.sglang_args.speculative_algorithm=NEXTN`。
 
-## 支持的算法
-
-`algorithm` 使用小写，内部映射为 SGLang 枚举：
-
-| 配置 | SGLang |
-| --- | --- |
-| `eagle` | `EAGLE` |
-| `eagle3` | `EAGLE3` |
-| `nextn` | `NEXTN` |
-| `standalone` | `STANDALONE` |
-| `ngram` | `NGRAM` |
-| `dflash` | `DFLASH` |
-| `dspark` | `DSPARK` |
-| `uno` | `UNO` |
-
-`draft_model_path` 对 eagle/eagle3/standalone/dflash 必填；`dspark` 在 target
-checkpoint 自带 draft 时可以不填；`nextn` 可以使用 target checkpoint 内的 MTP
-权重；`ngram` 不需要 draft 路径；`uno` 需要 `options.uno_lora_path`。
+`NEXTN` 用 target checkpoint 自带的 MTP 层做 draft，不需要 draft 路径；EAGLE、
+EAGLE3、STANDALONE 需要 `speculative_draft_model_path`。其他算法专用字段（例如
+UNO 的 `uno_lora_path`）同样是普通的 SGLang 字段，完整列表见
+`sglang.srt.server_args.ServerArgs`。
 
 ## Draft 加载格式
 
 `conf/default.yaml` 默认 `rollout.sglang_args.load_format: dummy`，因为 target
 权重由 trainer 后续推送。P1 不同步 draft，所以 draft 必须从自己的 checkpoint
-加载真实权重。`draft_load_format` 默认 `null`：target 使用 `dummy` 时内建逻辑
-强制 `speculative_draft_load_format: auto`，其他情况由 SGLang 沿用 target 的
-加载格式。显式设置 `draft_load_format: dummy` 会在启动时被拒绝。
+加载真实权重；而 SGLang 在 `speculative_draft_load_format` 未设置时会沿用 target
+的加载格式。因此只要某个 replica 设置了 `NGRAM` 以外的 `speculative_algorithm`、
+target 用 `dummy` 加载、且没有设置 `speculative_draft_load_format`，LoongSage
+就把它设为 `auto`。显式设置的值保持不变。
 
 ## PD 分离
 
-- regular 模式：regular replica 开启投机解码；
-- PD 模式：`apply_to: auto` 选择 decode replica 作为投机目标。SGLang 的
-  EAGLE-family PD handoff 需要 prefill 侧使用相同的投机参数来产出 draft seed
-  元数据与 hidden states，因此完整的投机参数会同时注入 prefill 和 decode；
-  `ngram` 不需要 draft handoff，只注入 decode；
-- `apply_to` 可显式设为 `regular` 或 `decode`；`prefill` 不是合法目标。
+`rollout.sglang_args` 作用于所有 replica，`rollout.sglang_replicas.<role>.sglang_args`
+只覆盖对应角色。
+
+- EAGLE 系列算法：SGLang 的 PD handoff 需要 prefill（产出 draft seed 元数据与
+  hidden states）和 decode 使用相同的投机参数，所以写在 `rollout.sglang_args` 里；
+- `NGRAM` 不需要 draft handoff，只写在 `rollout.sglang_replicas.decode.sglang_args` 里。
 
 ## 指标
 
@@ -80,4 +69,4 @@ trajectory。被 abort 的请求不写入 trajectory，不计入；partial rollo
 
 - draft 冻结；长跑 RL 中 target 策略漂移会降低 acceptance，联合训练见 #105。
 - 与 R3（`trainer.use_rollout_routing_replay`）、多模态、QAT 的组合尚未验证。
-- P1 不支持 per-replica 不同算法。
+- 不同 replica 使用不同算法的组合尚未验证。

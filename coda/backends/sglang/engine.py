@@ -18,7 +18,7 @@ from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.auth import admin_auth_headers
 from coda.backends.rollout_worker import RolloutWorker
 from coda.backends.sglang.channel_loader import LOADER_FQN, encode_channel_meta
-from coda.backends.sglang.speculative import validate_speculative_config
+from coda.backends.sglang.speculative import set_draft_load_format
 from coda.utils.logging_utils import redact_secrets
 from coda.utils import replica_utils
 logger = logging.getLogger(__name__)
@@ -90,7 +90,7 @@ class SglangEngine(RolloutWorker):
             assert rust_server not in ("1", "true"), \
                 "PD disaggregation is incompatible with SGLANG_RUST_SERVER"
 
-        validate_speculative_config(config)
+        set_draft_load_format(config)
         return config
 
     @override
@@ -263,7 +263,7 @@ class SglangEngine(RolloutWorker):
 
 
     @override
-    def update_weights_from_channel(self, meta_dict: dict, selector: str = "target"):
+    def update_weights_from_channel(self, meta_dict: dict):
         """Pull new weights over the already-established transfer-mesh channel.
 
         The weights arrive through SGLang's /update_weights_from_tensor with the
@@ -273,10 +273,7 @@ class SglangEngine(RolloutWorker):
 
         Args:
             meta_dict: The ChannelMeta dict, plus the ``weight_version`` label.
-            selector: Single SGLang weight-update selector: target, draft, or all.
         """
-        if selector not in ("target", "draft", "all"):
-            raise ValueError(f"Invalid weight-update selector {selector!r}")
         meta_dict = dict(meta_dict)
         weight_version = meta_dict.pop("weight_version")
         # Ensure the prefix/KV cache computed under the old weights is dropped before
@@ -286,17 +283,16 @@ class SglangEngine(RolloutWorker):
         # marker is cleared afterwards so the next version flushes exactly once.
         if not self._cache_flushed:
             self._flush_cache()
-        # The selector is single-valued. "target" avoids the draft runner waiting for a
-        # second weight stream that the trainer never sends; "all" expects the trainer to
-        # send target+draft tensors in one stream.
-        self._make_request("begin_weight_update", {"selector": selector}, timeout=600.0)
+        # selector="target": the draft runner would call the loader again and wait for a
+        # second stream the trainer never sends.
+        self._make_request("begin_weight_update", {"selector": "target"}, timeout=600.0)
         try:
             result = self._make_request(
                 "update_weights_from_tensor",
                 {
                     "serialized_named_tensors": encode_channel_meta(meta_dict, self.tp_size),
                     "load_format": LOADER_FQN,
-                    "selector": selector,
+                    "selector": "target",
                     "weight_version": weight_version,
                 },
                 timeout=600.0,

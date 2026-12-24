@@ -13,7 +13,6 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_
 from coda.utils.health_monitor import RolloutHealthMonitor
 from coda.utils import replica_utils
 from coda.transfer_mesh import ChannelMeta
-from coda.backends.sglang.speculative import apply_speculative_overlay
 from coda.backends.sglang.engine import SglangEngine
 from coda.backends.replica_group import ReplicaGroup
  
@@ -58,7 +57,6 @@ class RolloutManager:
 
         if self.config.rollout.backend == "sglang":
             self.config = SglangEngine.validate_config(self.config)
-            apply_speculative_overlay(self.config)
 
 
     def _create_replica_groups(self, scheduler):
