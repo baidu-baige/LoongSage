@@ -75,8 +75,6 @@ mooncake reads the GID index from the environment only. Before starting SGLang, 
 
 With `trainer.use_rollout_routing_replay` on, the expert routing of one record under PD is stitched from both halves: prefill returns the prompt range `[start_len, prompt_len)`, and decode returns only the generated range `[prompt_len, seqlen - 1)`. The Router injects `routed_experts_start_len` into the decode request so decode does not transfer the prompt range again.
 
-The KV transfer moves cache contents only, so decode has no routing record for the prompt range, which must therefore come from prefill. R3 under PD requires an SGLang build with `docker/patch/sglang-v1.0.1.patch` applied; the image built by the repository's Dockerfile already includes it.
-
 The wire encoding of the returned routed expert ids is chosen by the engine from the model's expert count (`uint8` for up to 256 experts, `int16` for up to 32768, otherwise `int32`) and needs no configuration. Each half reports the dtype it used in `meta_info.routed_experts_dtype`, and the Router decodes each half with the reported dtype.
 
 ## 6. Notes
