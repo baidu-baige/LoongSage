@@ -11,6 +11,8 @@ python -m coda.controller.trainer --config-name qwen3_30b_a3b/dapo_h20_1node \
   colocate=false fully_async.enable=true
 ```
 
+完整可运行的 2 节点全异步配方见 [qwen4_35b_a3b/swe_fully_async_h20_2node](../../conf/qwen4_35b_a3b/swe_fully_async_h20_2node.yaml)（1 个训练节点 + 1 个 rollout 节点）。
+
 ## 1.关键参数
 
 下表汇总全异步开关、直接参与异步调度的参数，以及会影响 step 边界清理行为的相关参数。下文统一使用以下符号：`B` 表示 `data_sources[0].num_prompts_per_step`，`N` 表示 `data_sources[0].num_trajectories_per_prompt`，`M` 表示 `trainer.mini_batch_size`。
