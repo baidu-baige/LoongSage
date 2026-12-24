@@ -17,8 +17,6 @@ RUN pip install ray[default]==2.55.1 hydra-core==1.3.8
 RUN pip install mlflow-skinny==3.16.0 wandb==0.28.0
 RUN pip install nvidia-resiliency-ext==0.6.0
 RUN pip install "flash-attn-4[cu13]==4.0.0b42"
-# Inkling2's Megatron-Bridge adapter uses Transformers' native Inkling2 configs.
-# Keep the version in the >=5.23,<5.24 range.
 RUN pip install transformers==5.23.0
 
 # for dsv4
@@ -43,7 +41,6 @@ RUN git clone https://github.com/NVIDIA/Megatron-LM.git && cd Megatron-LM && git
 
 # loongsage
 RUN git clone https://github.com/baidu-baige/LoongSage.git && cd LoongSage && pip install --no-deps --no-build-isolation -e .
-# LoongSage-specific SGLang adaptations
 RUN cd /sgl-workspace/sglang && git apply ../LoongSage/docker/patch/sglang-v1.0.1.patch
 RUN cd /sgl-workspace/Megatron-LM && git apply ../LoongSage/docker/patch/dsv41/megatron-core.patch
 RUN cd /sgl-workspace/Megatron-Bridge && git apply ../LoongSage/docker/patch/dsv41/megatron-bridge.patch
