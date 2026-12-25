@@ -443,8 +443,8 @@ class MultimodalProcessor(_ImagePipeline):
             raise MultimodalRequestError("image could not be decoded")
         image = images[0]
 
-        resize_kwargs = {"do_resize": False} if self._accepts_input_ids else {}
-        out = self.hf_processor.image_processor(images=[image], return_tensors="pt", **resize_kwargs)
+        # process_vision_info already resized the image to the Router's pixel bounds.
+        out = self.hf_processor.image_processor(images=[image], return_tensors="pt", do_resize=False)
         pixel_values, grid_thw = out["pixel_values"], out["image_grid_thw"]
         num_tokens = int(grid_thw[0].prod()) // (self.merge_size**2)
 
@@ -495,12 +495,13 @@ class MultimodalProcessor(_ImagePipeline):
         pils = self._load_pils(images)
         if self._accepts_input_ids:
             # Re-tokenizing Qwen4 text can turn a literal <|image_pad|> into a control token.
-            out = self.hf_processor(input_ids=folded_ids, images=pils, do_resize=False, return_tensors="pt")
+            inputs = {"input_ids": folded_ids}
         else:
             text = self.hf_processor.tokenizer.decode(
                 folded_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
             )
-            out = self.hf_processor(text=[text], images=pils, return_tensors="pt")
+            inputs = {"text": [text]}
+        out = self.hf_processor(**inputs, images=pils, do_resize=False, return_tensors="pt")
 
         expanded = out["input_ids"][0].tolist()
         if fold_pad_spans(expanded, self.image_pad_id) != folded_ids:

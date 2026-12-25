@@ -212,8 +212,8 @@ class _FakeHfProcessor:
         self.tokenizer = SimpleNamespace(decode=lambda ids, **kw: ids)  # "text" is the id list itself
         self.calls = []
 
-    def __call__(self, text, images, return_tensors):
-        self.calls.append((text, images))
+    def __call__(self, text, images, return_tensors, do_resize=None):
+        self.calls.append((text, images, do_resize))
         expanded, _ = expand_pad_spans(text[0], PAD, self.counts)
         grids = self.grids if self.grids is not None else [[1, 2, 2 * c] for c in self.counts]
         return {"input_ids": torch.tensor([expanded]), "image_grid_thw": torch.tensor(grids)}
@@ -255,7 +255,7 @@ class TestExpandWithProcessor:
 
         assert expanded == [1, 50, PAD, PAD, PAD, 51, 7, 50, PAD, PAD, 51, 5]
         assert spans == [(2, 5), (8, 10)]
-        assert hf.calls[0][0] == [folded] and len(hf.calls[0][1]) == 2
+        assert hf.calls[0] == ([folded], ["pil", "pil"], False)
 
     def test_native_input_ids_path_preserves_literal_special_token_ids(self, monkeypatch):
         hf = _FakeNativeHfProcessor([2])
