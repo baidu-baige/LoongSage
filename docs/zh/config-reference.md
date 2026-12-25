@@ -354,6 +354,7 @@ OPD（On-Policy Distillation）在 RL 流程中额外挂载若干 teacher 模型
 | `trainer.num_gpus_per_node` | `8` | 单节点训练 GPU 数。 | 同上，参与 `dp_size` 计算。 |
 | `trainer.use_rollout_log_probs` | `false` | 使用推理引擎返回的 `rollout_log_probs` 替代训练侧重算的 `old_log_probs`。 | 与 IS correction、M2PO 互斥。 |
 | `trainer.use_rollout_routing_replay` | `false` | 使用推理端记录的 MoE routing 结果做 replay。 | 用于对齐推理/训练 MoE 路由。 |
+| `trainer.freeze_moe_router` | `false` | 训练期间冻结 MoE router 参数（`requires_grad=False`）并禁用 router expert bias 更新（`moe_router_bias_update_rate = 0.0`、`frozen_expert_bias = True`）。 | 用于在 MoE RL 训练中固定路由以提升稳定性。 |
 | `trainer.use_fp32_lm_head` | `false` | LM head 是否使用 FP32 计算。 | 数值敏感场景可开启。 |
 | `trainer.forward_only` | `false` | 训练 worker 只做前向：不包 DDP（不分配梯度 buffer），也不构建 optimizer / LR scheduler。worker 只持有权重并同步给 rollout 引擎，每步仍重算 `old_log_probs` 并上报 IS / k3 等前向指标，但不做反向和参数更新。适合只评估训推一致性或只采样的场景，可省下梯度 buffer 与优化器状态的显存。 | `run_mode: rollout-only` 时自动置为 `true`，同时把 `critic.enable` 置为 `false`。不能与 `critic.enable` 同时开启，否则启动报错。权重从不更新，因此不支持保存：开启时需 `trainer.save_freq <= 0`，否则启动报错。任何需要训练的任务都必须为 `false`。 |
 | `trainer.temperature` | `1.0` | 采样温度。eval 轮次在 `rollout.eval.temperature` 非 `null` 时改用后者。 | 由 Router 管理，`completion_params.temperature` 不生效。 |
