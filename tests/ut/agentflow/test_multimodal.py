@@ -180,6 +180,11 @@ class _FakeImageProcessor:
         self.size = {"shortest_edge": shortest, "longest_edge": longest}
         self.patch_size = 16
         self.merge_size = 2
+        self.calls = []
+
+    def __call__(self, images, return_tensors, do_resize=None):
+        self.calls.append(do_resize)
+        return {"pixel_values": torch.zeros(1, 3), "image_grid_thw": torch.tensor([[1, 2, 2]])}
 
 
 class TestProcessorInit:
@@ -201,14 +206,23 @@ class _FakeHfProcessor:
     def __init__(self, counts, grids=None):
         self.image_processor = _FakeImageProcessor()
         self.image_token_id = PAD
+        self.image_token = "<|image_pad|>"
         self.counts = counts
         self.grids = grids
         self.tokenizer = SimpleNamespace(decode=lambda ids, **kw: ids)  # "text" is the id list itself
         self.calls = []
 
-    def __call__(self, text, images, return_tensors):
-        self.calls.append((text, images))
+    def __call__(self, text, images, return_tensors, do_resize=None):
+        self.calls.append((text, images, do_resize))
         expanded, _ = expand_pad_spans(text[0], PAD, self.counts)
+        grids = self.grids if self.grids is not None else [[1, 2, 2 * c] for c in self.counts]
+        return {"input_ids": torch.tensor([expanded]), "image_grid_thw": torch.tensor(grids)}
+
+
+class _FakeNativeHfProcessor(_FakeHfProcessor):
+    def __call__(self, images=None, text=None, input_ids=None, do_resize=None, return_tensors=None):
+        self.calls.append((input_ids, images, do_resize))
+        expanded, _ = expand_pad_spans(input_ids, PAD, self.counts)
         grids = self.grids if self.grids is not None else [[1, 2, 2 * c] for c in self.counts]
         return {"input_ids": torch.tensor([expanded]), "image_grid_thw": torch.tensor(grids)}
 
@@ -224,6 +238,14 @@ def _processor(hf, monkeypatch) -> MultimodalProcessor:
 
 
 class TestExpandWithProcessor:
+    def test_native_token_api_is_detected(self, monkeypatch):
+        proc = _processor(_FakeNativeHfProcessor([2]), monkeypatch)
+        assert proc._accepts_input_ids
+
+    def test_text_api_keeps_legacy_path(self, monkeypatch):
+        proc = _processor(_FakeHfProcessor([2]), monkeypatch)
+        assert not proc._accepts_input_ids
+
     def test_ids_come_from_processor(self, monkeypatch):
         hf = _FakeHfProcessor([3, 2])
         proc = _processor(hf, monkeypatch)
@@ -233,7 +255,21 @@ class TestExpandWithProcessor:
 
         assert expanded == [1, 50, PAD, PAD, PAD, 51, 7, 50, PAD, PAD, 51, 5]
         assert spans == [(2, 5), (8, 10)]
-        assert hf.calls[0][0] == [folded] and len(hf.calls[0][1]) == 2
+        assert hf.calls[0] == ([folded], ["pil", "pil"], False)
+
+    def test_native_input_ids_path_preserves_literal_special_token_ids(self, monkeypatch):
+        hf = _FakeNativeHfProcessor([2, 3, 4])
+        hf.tokenizer.decode = lambda *args, **kwargs: pytest.fail("Native input IDs must not be decoded")
+        proc = _processor(hf, monkeypatch)
+        # Use byte IDs to represent literal text, distinct from the image control ID.
+        text_ids = list(f"Compare the images and explain {hf.image_token}.".encode())
+        folded = [1, PAD, 2, PAD, 3, PAD, *text_ids]
+
+        expanded, spans = proc.expand_with_processor(folded, [_processed(n) for n in hf.counts])
+
+        assert expanded == [1, PAD, PAD, 2, PAD, PAD, PAD, 3, PAD, PAD, PAD, PAD, *text_ids]
+        assert spans == [(1, 3), (4, 7), (8, 12)]
+        assert hf.calls[0] == (folded, ["pil"] * 3, False)
 
     def test_no_images_skips_processor(self, monkeypatch):
         hf = _FakeHfProcessor([])

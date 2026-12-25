@@ -9,6 +9,7 @@ import base64
 import binascii
 import copy
 import hashlib
+import inspect
 import logging
 import math
 from collections import OrderedDict
@@ -404,6 +405,10 @@ class MultimodalProcessor(_ImagePipeline):
         image_processor = hf_processor.image_processor
 
         self.hf_processor = hf_processor
+        # Only opt in when the processor explicitly declares a token-ID API, not just **kwargs.
+        self._accepts_input_ids = callable(hf_processor) and "input_ids" in inspect.signature(
+            hf_processor
+        ).parameters
         self.min_pixels = int(min_pixels)
         self.max_pixels = int(max_pixels)
         self.patch_size = int(image_processor.patch_size)
@@ -438,7 +443,8 @@ class MultimodalProcessor(_ImagePipeline):
             raise MultimodalRequestError("image could not be decoded")
         image = images[0]
 
-        out = self.hf_processor.image_processor(images=[image], return_tensors="pt")
+        # process_vision_info already resized the image to the Router's pixel bounds.
+        out = self.hf_processor.image_processor(images=[image], return_tensors="pt", do_resize=False)
         pixel_values, grid_thw = out["pixel_values"], out["image_grid_thw"]
         num_tokens = int(grid_thw[0].prod()) // (self.merge_size**2)
 
@@ -474,8 +480,8 @@ class MultimodalProcessor(_ImagePipeline):
     ) -> tuple[list[int], list[tuple[int, int]]]:
         """Expanded ids of `folded_ids` as produced by the HF processor itself (used only by `verify_expansion`).
 
-        `folded_ids` holds one image pad per entry of `images`. The ids are decoded to text and run through
-        `hf_processor` with the pre-resized images. Returns `(expanded_ids, spans)`.
+        `folded_ids` holds one image pad per entry of `images`. Processors with a native token API
+        receive the ids directly; text-only APIs receive decoded text. Returns `(expanded_ids, spans)`.
 
         Raises:
             MultimodalRequestError: The processor output does not fold back to `folded_ids`, or its pad
@@ -487,10 +493,14 @@ class MultimodalProcessor(_ImagePipeline):
         import torch
 
         pils = self._load_pils(images)
-        text = self.hf_processor.tokenizer.decode(
-            folded_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
-        )
-        out = self.hf_processor(text=[text], images=pils, return_tensors="pt")
+        if self._accepts_input_ids:
+            inputs = {"input_ids": folded_ids}
+        else:
+            text = self.hf_processor.tokenizer.decode(
+                folded_ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+            )
+            inputs = {"text": [text]}
+        out = self.hf_processor(**inputs, images=pils, do_resize=False, return_tensors="pt")
 
         expanded = out["input_ids"][0].tolist()
         if fold_pad_spans(expanded, self.image_pad_id) != folded_ids:
@@ -539,15 +549,15 @@ class MultimodalProcessor(_ImagePipeline):
 
         tokenizer = self.hf_processor.tokenizer
         words = [tokenizer.encode(w, add_special_tokens=False) for w in ("look", "then", "compare", "end")]
-        folded: list[int] = [*words[0]]
+        folded = [*words[0]]
         for word_ids in words[1:]:
             folded += [self.image_pad_id, *word_ids]  # one pad per image, each followed by text
 
         try:
+            expected = expand_pad_spans(folded, self.image_pad_id, [image.num_tokens for image in images])
             actual = self.expand_with_processor(folded, images)
-        except MultimodalRequestError as exc:
-            raise RuntimeError(f"multimodal startup check failed: HF processor rejected the probe: {exc}") from exc
-        expected = expand_pad_spans(folded, self.image_pad_id, [image.num_tokens for image in images])
+        except ValueError as exc:
+            raise RuntimeError(f"multimodal startup check failed: expansion probe rejected: {exc}") from exc
         if actual != expected:
             raise RuntimeError(
                 "multimodal startup check failed: HF processor expansion differs from num_tokens-based expansion "
