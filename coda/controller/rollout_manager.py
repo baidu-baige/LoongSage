@@ -58,6 +58,8 @@ class RolloutManager:
         if self.config.rollout.backend == "sglang":
             self.config = SglangEngine.validate_config(self.config)
 
+        # todo validate
+
 
     def _create_replica_groups(self, scheduler):
         """
