@@ -8,7 +8,7 @@ from collections import Counter, defaultdict
 from concurrent.futures.process import BrokenProcessPool
 from typing import Any, Callable, cast
 
-import orjson as json
+import meteorjson as json
 from fastapi import status
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware

@@ -1,4 +1,4 @@
-FROM lmsysorg/sglang:v1.0.0
+FROM lmsysorg/sglang:v1.0.1
 
 WORKDIR /sgl-workspace
 
@@ -22,7 +22,7 @@ RUN pip install transformers==5.23.0
 # for dsv4
 RUN pip install --no-build-isolation git+https://github.com/Dao-AILab/fast-hadamard-transform.git@v1.1.0.post2
 # for qwen3.8
-RUN pip install flash-linear-attention==0.5.2
+RUN pip install flash-linear-attention==0.6.2
 # for qwen-vl
 RUN pip install qwen-vl-utils==0.0.14
 
@@ -39,22 +39,9 @@ RUN ARCH="$(uname -m)" && case "$ARCH" in \
 RUN git clone https://github.com/NVIDIA-NeMo/Megatron-Bridge.git && cd Megatron-Bridge && git checkout 17530a274 && pip install --no-deps --no-build-isolation -e .
 RUN git clone https://github.com/NVIDIA/Megatron-LM.git && cd Megatron-LM && git checkout 2ab6361e4 && pip install --no-deps --no-build-isolation -e .
 
-# sglang main b7b58a5153 + upstream qwen4 branch (Qwen4 day-0, 1aa4540dc6).
-# 4d86ea2ea5 is on main only (after b7b58a5153): without it
-# release_memory_occupation(tags=["kv_cache"]) writes into unmapped PLE state
-# pools and fails with CUDA error 700 on the colocated offload path.
-RUN rm -rf sglang && git clone https://github.com/sgl-project/sglang.git && cd sglang && git checkout b7b58a5153 \
-    && git -c user.name=loongsage -c user.email=loongsage@localhost merge --no-ff --no-edit 1aa4540dc6 \
-    && git -c user.name=loongsage -c user.email=loongsage@localhost cherry-pick 4d86ea2ea5 \
-    && cd python && pip install --no-deps --no-build-isolation -e .
-
-# deps the merged sglang tree pins above the v1.0.0 image (sglang is installed with --no-deps)
-RUN pip install sgl-deep-ep==0.1.3 tml-renderers==0.4.2 xgrammar==0.2.9
-
 # loongsage
 RUN git clone https://github.com/baidu-baige/LoongSage.git && cd LoongSage && pip install --no-deps --no-build-isolation -e .
-# patch
-RUN cd /sgl-workspace/sglang && git apply ../LoongSage/docker/patch/sglang-b7b58a5153.patch
+RUN cd /sgl-workspace/sglang && git apply ../LoongSage/docker/patch/sglang-v1.0.1.patch
 RUN cd /sgl-workspace/Megatron-LM && git apply ../LoongSage/docker/patch/dsv41/megatron-core.patch
 RUN cd /sgl-workspace/Megatron-Bridge && git apply ../LoongSage/docker/patch/dsv41/megatron-bridge.patch
 RUN cd /sgl-workspace/Megatron-Bridge && git apply ../LoongSage/docker/patch/inkling2/megatron-bridge.patch

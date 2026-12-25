@@ -788,7 +788,30 @@ def _patch_dsa_cudnn_deterministic_topk():
     kernels._indexer_top_k_wrapper_chunked = _patched
 
 
+def _patch_fla_module_aliases():
+    """FLA 0.6 reorganized ``fla.modules.*`` (e.g. ``convolution`` ->
+    ``causal_conv1d``, ``l2norm`` -> ``norm.l2norm``). The pinned Megatron-LM
+    still imports the legacy 0.5.x paths, so alias the old module names to the
+    new locations in ``sys.modules``. No-op on FLA 0.5.x where the old paths
+    already exist."""
+    import sys
+
+    aliases = {
+        "fla.modules.convolution": "fla.modules.causal_conv1d",
+        "fla.modules.l2norm": "fla.modules.norm.l2norm",
+    }
+    for old_name, new_name in aliases.items():
+        if old_name in sys.modules:
+            continue
+        try:
+            module = importlib.import_module(new_name)
+        except ImportError:
+            continue
+        sys.modules[old_name] = module
+
+
 _patch_distributed_optimizer_init()
+_patch_fla_module_aliases()
 _patch_fp32_shard_leaf()
 _patch_fused_adam_fp32_master_remainder()
 _patch_csa_cute_launch_cache()

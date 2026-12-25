@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any, Literal
 
-import orjson
+import meteorjson
 import pybase64
 import torch
 from pydantic import ValidationError
@@ -371,7 +371,7 @@ def parse_generate_json(body: bytes) -> dict[str, Any]:
     collection can promote them into the generations that full collections walk.
     """
     with _gc_paused():
-        response_json = orjson.loads(body)
+        response_json = meteorjson.loads(body)
         meta = response_json.get("meta_info") if isinstance(response_json, dict) else None
         if isinstance(meta, dict):
             items = meta.pop("output_token_logprobs", None)
@@ -416,7 +416,7 @@ def _decode_response_r3(
         raise RuntimeError(
             "[r3] PD prefill response carries no meta_info.routed_experts; "
             "R3 under PD requires the SGLang build with "
-            "docker/patch/sglang-b7b58a5153.patch applied"
+            "docker/patch/sglang-v1.0.1.patch applied"
         )
     prefill_rows = meta.get("prompt_tokens", 0) - routed_experts_start_len
     parts = [
@@ -479,7 +479,7 @@ def decode_generate_body(
     ):
         prefill_meta = None
         if prefill_body is not None:
-            prefill_meta = orjson.loads(prefill_body).get("meta_info") or {}
+            prefill_meta = meteorjson.loads(prefill_body).get("meta_info") or {}
         routed_experts = _decode_response_r3(
             response_json.get("meta_info") or {}, routed_experts_start_len, prefill_meta
         )
