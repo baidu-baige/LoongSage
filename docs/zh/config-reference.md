@@ -138,6 +138,14 @@ Sandbox 后端配置属于数据源，可在单数据源模板 `data_source.sand
 | `sglang_replicas.decode.num_gpus_per_replica` | `8` | 单个 decode replica 的 GPU 数。 |  |
 | `sglang_replicas.decode.sglang_args` | `{disable_cuda_graph: false}` | 为 decode replica 覆盖 `rollout.sglang_args`（decode 通常需要开启 CUDA graph）。 | 只影响 decode replica。 |
 
+#### 投机解码 rollout
+
+投机解码没有专门的配置段：在 `rollout.sglang_args`（或某个 replica 的
+`sglang_args`，命令行要加 `+`）里写 SGLang 的 `speculative_*` 字段即可。target
+用 `dummy` 加载，所以要设置 `speculative_draft_load_format: auto`，让冻结的
+draft 加载真实权重。算法、PD 分离和 `rollout/spec_*` 指标见
+[投机解码](speculative-decoding.md)。
+
 ### 4.3 sampler / filter / eval
 
 | 参数 | 默认 | 说明 | 约束 |

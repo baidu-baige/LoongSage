@@ -138,6 +138,15 @@ Controls the SGLang inference cluster, the sampler, filters and eval.
 | `sglang_replicas.decode.num_gpus_per_replica` | `8` | GPUs per decode replica. |  |
 | `sglang_replicas.decode.sglang_args` | `{disable_cuda_graph: false}` | Overrides `rollout.sglang_args` for the decode replica (decode usually wants CUDA graph on). | Only affects the decode replica. |
 
+#### Speculative rollout
+
+Speculative decoding has no dedicated config section. Set SGLang's
+`speculative_*` fields in `rollout.sglang_args` (or a replica's `sglang_args`;
+add `+` on the command line). The target loads with `dummy`, so set
+`speculative_draft_load_format: auto` for the frozen draft to load real weights.
+See [Speculative Decoding](speculative-decoding.md) for algorithms, PD
+disaggregation and the `rollout/spec_*` metrics.
+
 ### 4.3 sampler / filter / eval
 
 | Field | Default | Description | Constraints |

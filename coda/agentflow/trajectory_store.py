@@ -387,6 +387,15 @@ class Trajectory(PydanticModel):
     masked_out: bool = False
 
     num_turns: int = 0
+
+    # Speculative decoding counters from SGLang meta_info, summed over the turns that ran verify
+    # steps (all 0 without speculative decoding). spec_accepted_tokens is those turns'
+    # completion_tokens, so accepted / verify_count is SGLang's accept length (bonus included).
+    spec_verify_count: int = 0
+    spec_accepted_tokens: int = 0
+    spec_correct_drafts: int = 0
+    spec_proposed_drafts: int = 0
+
     metadata: dict[str, Any] = Field(default_factory=dict)
     status: TrajectoryStatus = TrajectoryStatus.PENDING
 

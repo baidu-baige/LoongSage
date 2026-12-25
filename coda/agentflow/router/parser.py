@@ -272,6 +272,11 @@ class LLMGenerateResponse:
     logprobs: list[float]
     weight_version: int
     routed_experts: torch.Tensor | None = None
+    # Speculative decoding counters from meta_info; all 0 when the request ran no verify step.
+    spec_verify_count: int = 0
+    spec_accepted_tokens: int = 0
+    spec_correct_drafts: int = 0
+    spec_proposed_drafts: int = 0
 
 
 # Wire dtypes SGLang may report in meta_info["routed_experts_dtype"]; absent means int32.
@@ -894,6 +899,13 @@ class TrajectoryParser:
             weight_version=weight_version,
             routed_experts=routed_experts,
         )
+        # SGLang sets spec_* only for a finished request that ran verify steps.
+        spec_verify_count = int(meta.get("spec_verify_ct") or 0)
+        if spec_verify_count > 0:
+            payload.spec_verify_count = spec_verify_count
+            payload.spec_accepted_tokens = int(meta.get("completion_tokens") or 0)
+            payload.spec_correct_drafts = int(meta.get("spec_num_correct_drafts") or 0)
+            payload.spec_proposed_drafts = int(meta.get("spec_num_proposed_drafts") or 0)
 
         reasoning_content, visible_text = self._parse_reasoning(generated_text)
         content, tool_calls = self._parse_tool_calls(visible_text, tools)
@@ -988,6 +1000,12 @@ class TrajectoryParser:
                            active.attempt_id if active else None, active.status if active else None)
             return
         trajectory = active
+
+        # Subagent turns ran on the same engines, so they count toward acceptance too.
+        trajectory.spec_verify_count += payload.spec_verify_count
+        trajectory.spec_accepted_tokens += payload.spec_accepted_tokens
+        trajectory.spec_correct_drafts += payload.spec_correct_drafts
+        trajectory.spec_proposed_drafts += payload.spec_proposed_drafts
 
         base = len(trajectory.tokens)
         self._append_triplet(

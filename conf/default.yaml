@@ -107,7 +107,9 @@ rollout:
   env_vars:
     # Idle keep-alive (s) of SGLang's HTTP server; checked against rollout_client_keepalive_seconds.
     SGLANG_TIMEOUT_KEEP_ALIVE: "30"
-  sglang_args:                # Dict of SGLang ``ServerArgs`` fields.
+  # Dict of SGLang `ServerArgs` fields. Speculative decoding is enabled with SGLang's
+  # speculative_* fields here or in a replica's sglang_args; see docs/en/speculative-decoding.md.
+  sglang_args:
     mem_fraction_static: 0.8
     disable_cuda_graph: true
     disable_custom_all_reduce: true

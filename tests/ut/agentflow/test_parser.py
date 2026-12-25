@@ -1255,6 +1255,56 @@ def test_update_trajectory_records_weight_versions() -> None:
     assert stored.rollout_weight_versions == [7, 7]
 
 
+def test_update_trajectory_sums_speculative_counters() -> None:
+    """spec_* meta_info adds up across turns; a turn without verify steps adds nothing."""
+    parser = make_parser(r3_enabled=False)
+    trajectory = Trajectory(
+        trajectory_id="traj-spec",
+        prompt_id="prompt-0",
+        status=TrajectoryStatus.GENERATING,
+    )
+    parser.trajectory_store.add(trajectory.trajectory_id, trajectory)
+
+    def turn(meta: dict) -> None:
+        turn_ctx = TurnInputContext(
+            delta_prompt_ids=[1],
+            input_ids=[1],
+            start_new_segment=True,
+            raw_new_messages=[],
+            target_segment_id=0,
+            new_segment_origin="root",
+        )
+        payload, assistant_message, _ = parser.build_assistant_message({
+            "text": "ok",
+            "meta_info": {
+                "weight_version": "1",
+                "output_token_logprobs": [[-0.1, 3]],
+                **meta,
+            },
+        })
+        parser.update_trajectory(trajectory, turn_ctx, payload, assistant_message)
+
+    turn({
+        "completion_tokens": 30,
+        "spec_verify_ct": 10,
+        "spec_num_correct_drafts": 18,
+        "spec_num_proposed_drafts": 30,
+    })
+    turn({
+        "completion_tokens": 8,
+        "spec_verify_ct": 4,
+        "spec_num_correct_drafts": 3,
+        "spec_num_proposed_drafts": 12,
+    })
+    turn({"completion_tokens": 5})
+
+    stored = parser.trajectory_store.get(["traj-spec"])["traj-spec"][-1]
+    assert stored.spec_verify_count == 14
+    assert stored.spec_accepted_tokens == 38
+    assert stored.spec_correct_drafts == 21
+    assert stored.spec_proposed_drafts == 42
+
+
 def test_build_assistant_message_rejects_negative_weight_version() -> None:
     """-1 is the prompt-token / unset sentinel, so it must not come back as a real version."""
     parser = make_parser(r3_enabled=False)

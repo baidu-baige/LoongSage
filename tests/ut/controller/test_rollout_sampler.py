@@ -405,6 +405,37 @@ class TestStatMetrics:
         assert sampler.metrics[1]["extra"][spec] == [0]
         assert sampler.metrics[1]["rollout/swe_submitted_sum"] == 0
 
+    def test_speculative_metrics_are_ratios_of_sums(self):
+        from coda.controller.rollout_sampler import RolloutSampler
+
+        config = make_minimal_config()
+        config.data_sources.append(copy.deepcopy(config.data_sources[0]))
+        sampler = RolloutSampler(config, Mock(), Mock())
+        group = create_test_trajectory_group("prompt_0", num_trajectories=2)
+        # Per-trajectory accept lengths are 4.0 and 1.0; the long one dominates the sum.
+        for traj, (verify, accepted, correct, proposed) in zip(
+            group.trajectories, [(100, 400, 270, 300), (10, 10, 0, 30)]
+        ):
+            traj.spec_verify_count = verify
+            traj.spec_accepted_tokens = accepted
+            traj.spec_correct_drafts = correct
+            traj.spec_proposed_drafts = proposed
+        sampler._stat_metrics(group, step=0)
+
+        metrics = sampler.metrics[0]
+        for prefix in ("rollout/", "rollout_per_ds/ds0_"):
+            assert metrics[prefix + "spec_verify_count"] == 110
+            assert metrics[prefix + "spec_accept_length"] == pytest.approx(410 / 110)
+            assert metrics[prefix + "spec_accept_rate"] == pytest.approx(270 / 330)
+
+    def test_speculative_metrics_absent_without_verify_steps(self):
+        from coda.controller.rollout_sampler import RolloutSampler
+
+        sampler = RolloutSampler(make_minimal_config(), Mock(), Mock())
+        sampler._stat_metrics(create_test_trajectory_group("prompt_0"), step=0)
+
+        assert not any("spec_" in key for key in sampler.metrics[0] if "/" in key)
+
     def test_stat_metrics_initializes_step(self):
         """Test _stat_metrics initializes metrics dict for a new step."""
         from coda.controller.rollout_sampler import RolloutSampler
