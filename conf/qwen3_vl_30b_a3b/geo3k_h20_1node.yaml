@@ -63,7 +63,7 @@ trainer:
   mini_batch_size: 64
   max_tokens_per_gpu: 20480
   use_dynamic_batch_size: true
-  save_freq: 10
+  save_freq: 50
   use_rollout_routing_replay: true
   use_fp32_lm_head: true
 

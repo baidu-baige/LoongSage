@@ -97,7 +97,7 @@ trainer:
   use_dynamic_batch_size: true
   use_rollout_routing_replay: true
   use_fp32_lm_head: true
-  save_freq: 20             # save_hf=true writes a full checkpoint copy (~same size as hf_model_path)
+  save_freq: 50             # save_hf=true writes a full checkpoint copy (~same size as hf_model_path)
   save_hf: true
   async_save: false
   nccl_timeout_minutes: 60
