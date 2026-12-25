@@ -258,15 +258,18 @@ class TestExpandWithProcessor:
         assert hf.calls[0] == ([folded], ["pil", "pil"], False)
 
     def test_native_input_ids_path_preserves_literal_special_token_ids(self, monkeypatch):
-        hf = _FakeNativeHfProcessor([2])
+        hf = _FakeNativeHfProcessor([2, 3, 4])
+        hf.tokenizer.decode = lambda *args, **kwargs: pytest.fail("Native input IDs must not be decoded")
         proc = _processor(hf, monkeypatch)
-        folded = [1, PAD, 42, 99, 2]
+        # Use byte IDs to represent literal text, distinct from the image control ID.
+        text_ids = list(f"Compare the images and explain {hf.image_token}.".encode())
+        folded = [1, PAD, 2, PAD, 3, PAD, *text_ids]
 
-        expanded, spans = proc.expand_with_processor(folded, [_processed(2)])
+        expanded, spans = proc.expand_with_processor(folded, [_processed(n) for n in hf.counts])
 
-        assert expanded == [1, PAD, PAD, 42, 99, 2]
-        assert spans == [(1, 3)]
-        assert hf.calls[0] == (folded, ["pil"], False)
+        assert expanded == [1, PAD, PAD, 2, PAD, PAD, PAD, 3, PAD, PAD, PAD, PAD, *text_ids]
+        assert spans == [(1, 3), (4, 7), (8, 12)]
+        assert hf.calls[0] == (folded, ["pil"] * 3, False)
 
     def test_no_images_skips_processor(self, monkeypatch):
         hf = _FakeHfProcessor([])

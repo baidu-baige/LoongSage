@@ -494,7 +494,6 @@ class MultimodalProcessor(_ImagePipeline):
 
         pils = self._load_pils(images)
         if self._accepts_input_ids:
-            # Re-tokenizing Qwen4 text can turn a literal <|image_pad|> into a control token.
             inputs = {"input_ids": folded_ids}
         else:
             text = self.hf_processor.tokenizer.decode(
@@ -549,22 +548,10 @@ class MultimodalProcessor(_ImagePipeline):
             images.append(self._process_uncached(ref, image_sha256(ref)))  # bypass the cache: probes stay out of it
 
         tokenizer = self.hf_processor.tokenizer
-        if self._accepts_input_ids:
-            content = [{"type": "image_url", "image_url": {"url": image.png_data_uri}} for image in images]
-            content.append(
-                {"type": "text", "text": f"Compare the images and explain {self.hf_processor.image_token}."}
-            )
-            folded = tokenizer.apply_chat_template(
-                [{"role": "user", "content": content}],
-                tokenize=True,
-                add_generation_prompt=True,
-                return_dict=False,
-            )
-        else:
-            words = [tokenizer.encode(w, add_special_tokens=False) for w in ("look", "then", "compare", "end")]
-            folded = [*words[0]]
-            for word_ids in words[1:]:
-                folded += [self.image_pad_id, *word_ids]  # one pad per image, each followed by text
+        words = [tokenizer.encode(w, add_special_tokens=False) for w in ("look", "then", "compare", "end")]
+        folded = [*words[0]]
+        for word_ids in words[1:]:
+            folded += [self.image_pad_id, *word_ids]  # one pad per image, each followed by text
 
         try:
             expected = expand_pad_spans(folded, self.image_pad_id, [image.num_tokens for image in images])
