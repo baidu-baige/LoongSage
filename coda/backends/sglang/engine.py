@@ -18,7 +18,6 @@ from sglang.srt.utils import kill_process_tree
 from sglang.srt.utils.auth import admin_auth_headers
 from coda.backends.rollout_worker import RolloutWorker
 from coda.backends.sglang.channel_loader import LOADER_FQN, encode_channel_meta
-from coda.backends.sglang.speculative import set_draft_load_format
 from coda.utils.logging_utils import redact_secrets
 from coda.utils import replica_utils
 logger = logging.getLogger(__name__)
@@ -90,7 +89,6 @@ class SglangEngine(RolloutWorker):
             assert rust_server not in ("1", "true"), \
                 "PD disaggregation is incompatible with SGLANG_RUST_SERVER"
 
-        set_draft_load_format(config)
         return config
 
     @override

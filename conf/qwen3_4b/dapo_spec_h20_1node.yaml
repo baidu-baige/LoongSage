@@ -1,0 +1,83 @@
+# @package _global_
+# Qwen3-4B DAPO + EAGLE3 speculative decoding (P1: serving-only) on a single 8-GPU
+# H20 node (colocated rollout + training).
+#
+# 1. Download the model and dataset, and get a Qwen3-4B-compatible EAGLE3 draft
+#    checkpoint (download or train one):
+#      hf download Qwen/Qwen3-4B --local-dir /root/Qwen3-4B
+#      hf download Haitao999/DAPO-Math-17k-unique --repo-type=dataset \
+#        --local-dir /root/DAPO-Math-17k-unique
+#
+# 2. Launch with those paths:
+#      bash examples/start.sh qwen3_4b/dapo_spec_h20_1node \
+#        hf_model_path=/root/Qwen3-4B \
+#        data_source.dataset.prompt_data_path=/root/DAPO-Math-17k-unique \
+#        rollout.sglang_args.speculative_draft_model_path=/root/Qwen3-4B-EAGLE3
+#
+# The draft stays frozen in P1; joint draft training is tracked in #105.
+defaults:
+  - /default
+  - _self_
+
+checkpoint_path: ./checkpoints
+hf_model_path: ???
+colocate: true
+total_steps: 100
+
+data_source:
+  dataset:
+    prompt_data_path: ???
+    input_key: prompt
+    label_key: reward_model
+  reward:
+    name: dapo_math
+    overlong_penalty_length: 4096
+  num_prompts_per_step: 64
+  num_trajectories_per_prompt: 8
+  max_response_len_per_trajectory: 20480
+
+rollout:
+  num_gpus_per_node: 8
+  sglang_args:
+    mem_fraction_static: 0.7
+    disable_cuda_graph: false
+    # SGLang resets this to 48 for EAGLE-family algorithms unless it is set. 512 covers
+    # the per-replica peak (64 x 8 trajectories on one 8-GPU replica).
+    max_running_requests: 512
+    speculative_algorithm: EAGLE3
+    speculative_draft_model_path: ???
+    speculative_num_steps: 1
+    speculative_eagle_topk: 1
+    speculative_num_draft_tokens: 2
+    # The target loads with dummy weights (pushed by the trainer) and an unset draft
+    # load format follows it, so load the draft's real weights explicitly.
+    speculative_draft_load_format: auto
+
+agentflow:
+  dump_trajectory_path: "log/trajectories"
+
+trainer:
+  mini_batch_size: 128
+  max_tokens_per_gpu: 20480
+  use_dynamic_batch_size: true
+
+megatron:
+  model:
+    tensor_model_parallel_size: 4
+    pipeline_model_parallel_size: 2
+    virtual_pipeline_model_parallel_size: null
+    context_parallel_size: 1
+    expert_model_parallel_size: 1
+    expert_tensor_parallel_size: 1
+
+algorithm:
+  advantage_estimator: grpo
+  advantage_norm_mode: group_zscore
+  policy_loss: grpo
+  loss_agg_mode: token-mean
+  is_correction:
+    enable: true
+    action: mask
+    level: token
+    lower_bound: 0.5
+    upper_bound: 2

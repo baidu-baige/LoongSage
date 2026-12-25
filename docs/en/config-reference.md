@@ -142,8 +142,8 @@ Controls the SGLang inference cluster, the sampler, filters and eval.
 
 Speculative decoding has no dedicated config section. Set SGLang's
 `speculative_*` fields in `rollout.sglang_args` (or a replica's `sglang_args`;
-add `+` on the command line). When the target loads with `dummy`, LoongSage sets
-`speculative_draft_load_format: auto` so the frozen draft loads real weights.
+add `+` on the command line). The target loads with `dummy`, so set
+`speculative_draft_load_format: auto` for the frozen draft to load real weights.
 See [Speculative Decoding](speculative-decoding.md) for algorithms, PD
 disaggregation and the `rollout/spec_*` metrics.
 

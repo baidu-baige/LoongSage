@@ -142,7 +142,7 @@ Sandbox 后端配置属于数据源，可在单数据源模板 `data_source.sand
 
 投机解码没有专门的配置段：在 `rollout.sglang_args`（或某个 replica 的
 `sglang_args`，命令行要加 `+`）里写 SGLang 的 `speculative_*` 字段即可。target
-用 `dummy` 加载时，LoongSage 会设置 `speculative_draft_load_format: auto`，让冻结的
+用 `dummy` 加载，所以要设置 `speculative_draft_load_format: auto`，让冻结的
 draft 加载真实权重。算法、PD 分离和 `rollout/spec_*` 指标见
 [投机解码](speculative-decoding.md)。
 

@@ -20,6 +20,7 @@ rollout:
     speculative_num_steps: 3
     speculative_eagle_topk: 1
     speculative_num_draft_tokens: 4   # num_steps + 1 when eagle_topk=1
+    speculative_draft_load_format: auto   # required, see "Draft load format"
 ```
 
 `speculative_*` keys are not in `conf/default.yaml`, so a command-line override
@@ -30,15 +31,52 @@ draft path. EAGLE, EAGLE3 and STANDALONE need `speculative_draft_model_path`.
 Other algorithm-specific fields (e.g. `uno_lora_path` for UNO) are also plain
 SGLang fields. See `sglang.srt.server_args.ServerArgs` for the full list.
 
+Set `max_running_requests` explicitly. With any speculative algorithm, SGLang
+resets an unset `max_running_requests` to 48 per replica, which is far below the
+concurrent trajectories of a typical RL step. Size it to the per-replica peak;
+larger values also take memory from the KV cache (and, for hybrid
+linear-attention models, from the speculative state cache).
+
+## Choosing `speculative_num_steps`
+
+More draft steps raise the acceptance length but make each verify step cost
+more, and that cost grows with the number of requests a replica decodes at
+once. In a synchronous rollout every request of the step starts together, so
+the first part of the step runs at high concurrency and short context, where
+extra draft tokens cost more than they save. Longer contexts make verification
+cheaper per token, so long agent trajectories gain more from extra steps.
+
+Measured rollout speedup (base rollout time / speculative rollout time − 1),
+NEXTN with `speculative_eagle_topk: 1`, 8 × H20, two TP4 replicas:
+
+| Workload | 1 step | 2 steps | 3 steps |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B, DAPO 32 × 8, 3 rollout-only steps, one run per setting | +28% (accept 1.81) | +30% (accept 2.27) | +17% (accept 2.44) |
+| Qwen3.8-27B, mini-SWE 32 × 8, time until half of the trajectories finished | +10%~+18% | not measured | +12%~+20% |
+
+The SWE ranges come from comparing against two base runs, which differed by 7%
+from each other. To pick a value for another model or workload, run a few
+`run_mode=rollout-only` steps per setting and compare `timing/rollout` and
+`rollout/spec_accept_length`.
+
+## Recipes
+
+| Recipe | Model | Algorithm | Resources |
+| --- | --- | --- | --- |
+| [qwen3_4b/dapo_spec_h20_1node](../../conf/qwen3_4b/dapo_spec_h20_1node.yaml) | Qwen3-4B, DAPO math | EAGLE3 (separate draft checkpoint) | 1 node × 8 H20 |
+| [qwen4_35b_a3b/dapo_spec_h20_1node](../../conf/qwen4_35b_a3b/dapo_spec_h20_1node.yaml) | Qwen4-35B-A3B, DAPO math | NEXTN (MTP layer in the checkpoint) | 1 node × 8 H20 |
+| [qwen3.8_27b/swe_spec_h20_1node](../../conf/qwen3.8_27b/swe_spec_h20_1node.yaml) | Qwen3.8-27B, mini-SWE (R2E-Gym) | NEXTN (MTP layer in the checkpoint) | 1 node × 8 H20 |
+
 ## Draft load format
+
+Set `speculative_draft_load_format: auto` for every algorithm that has a draft
+model (all except `NGRAM`). LoongSage does not set it for you.
 
 `conf/default.yaml` defaults to `rollout.sglang_args.load_format: dummy` because
 the trainer pushes target weights later. The draft is **not** synced in P1, so
-it must load real weights from its checkpoint, but SGLang gives an unset
-`speculative_draft_load_format` the target's load format. LoongSage therefore
-sets `speculative_draft_load_format: auto` on every replica that has a
-`speculative_algorithm` other than `NGRAM`, loads the target with `dummy`, and
-leaves `speculative_draft_load_format` unset. An explicit value is kept.
+it must load real weights from its checkpoint. SGLang gives an unset
+`speculative_draft_load_format` the target's load format, so without this field
+the draft starts with random weights.
 
 ## PD disaggregation
 

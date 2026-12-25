@@ -18,6 +18,7 @@ rollout:
     speculative_num_steps: 3
     speculative_eagle_topk: 1
     speculative_num_draft_tokens: 4   # eagle_topk=1 时为 num_steps + 1
+    speculative_draft_load_format: auto   # 必须设置，见「Draft 加载格式」
 ```
 
 `conf/default.yaml` 里没有 `speculative_*` 字段，命令行覆盖时要加 `+`，例如
@@ -28,14 +29,47 @@ EAGLE3、STANDALONE 需要 `speculative_draft_model_path`。其他算法专用�
 UNO 的 `uno_lora_path`）同样是普通的 SGLang 字段，完整列表见
 `sglang.srt.server_args.ServerArgs`。
 
+要显式设置 `max_running_requests`。开启任何投机算法后，如果没设这个字段，SGLang
+会把每个 replica 的 `max_running_requests` 重置为 48，远低于一个 RL step 常见的并发
+trajectory 数。按单个 replica 的并发峰值设置；值越大，从 KV cache 里占走的显存越多
+（混合线性注意力模型还会占用投机状态缓存）。
+
+## 选择 `speculative_num_steps`
+
+draft 步数越多，acceptance length 越高，但每次 verify 也越贵，而且一个 replica
+同时解码的请求越多，这部分开销越大。同步 rollout 里一个 step 的所有请求同时开始，
+所以 step 的前半段并发高、上下文短，多猜的 token 省下的时间抵不过验证它们的开销。
+上下文越长，每个 token 的验证开销越低，所以长的 agent 轨迹更适合多猜几步。
+
+实测 rollout 加速（base rollout 时间 / 开投机后的 rollout 时间 − 1），NEXTN，
+`speculative_eagle_topk: 1`，8 × H20，两个 TP4 replica：
+
+| 场景 | 1 步 | 2 步 | 3 步 |
+| --- | --- | --- | --- |
+| Qwen4-35B-A3B，DAPO 32 × 8，只做 rollout 3 步，每种设置跑一次 | +28%（accept 1.81） | +30%（accept 2.27） | +17%（accept 2.44） |
+| Qwen3.8-27B，mini-SWE 32 × 8，一半轨迹完成的时刻 | +10%~+18% | 未测 | +12%~+20% |
+
+SWE 的范围来自和两次 base 运行分别比较，两次 base 本身相差 7%。换模型或场景时，
+每种设置用 `run_mode=rollout-only` 跑几步，比较 `timing/rollout` 和
+`rollout/spec_accept_length` 再选。
+
+## 配方
+
+| 配方 | 模型 | 算法 | 资源 |
+| --- | --- | --- | --- |
+| [qwen3_4b/dapo_spec_h20_1node](../../conf/qwen3_4b/dapo_spec_h20_1node.yaml) | Qwen3-4B，DAPO 数学 | EAGLE3（单独的 draft checkpoint） | 单机 8×H20 |
+| [qwen4_35b_a3b/dapo_spec_h20_1node](../../conf/qwen4_35b_a3b/dapo_spec_h20_1node.yaml) | Qwen4-35B-A3B，DAPO 数学 | NEXTN（checkpoint 自带的 MTP 层） | 单机 8×H20 |
+| [qwen3.8_27b/swe_spec_h20_1node](../../conf/qwen3.8_27b/swe_spec_h20_1node.yaml) | Qwen3.8-27B，mini-SWE（R2E-Gym） | NEXTN（checkpoint 自带的 MTP 层） | 单机 8×H20 |
+
 ## Draft 加载格式
+
+凡是有 draft 模型的算法（`NGRAM` 以外的都算），都要设置
+`speculative_draft_load_format: auto`。LoongSage 不会替你设置。
 
 `conf/default.yaml` 默认 `rollout.sglang_args.load_format: dummy`，因为 target
 权重由 trainer 后续推送。P1 不同步 draft，所以 draft 必须从自己的 checkpoint
-加载真实权重；而 SGLang 在 `speculative_draft_load_format` 未设置时会沿用 target
-的加载格式。因此只要某个 replica 设置了 `NGRAM` 以外的 `speculative_algorithm`、
-target 用 `dummy` 加载、且没有设置 `speculative_draft_load_format`，LoongSage
-就把它设为 `auto`。显式设置的值保持不变。
+加载真实权重。SGLang 在 `speculative_draft_load_format` 未设置时会沿用 target
+的加载格式，所以不设这个字段，draft 就是随机权重。
 
 ## PD 分离
 
