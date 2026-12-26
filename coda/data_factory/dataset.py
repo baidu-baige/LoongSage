@@ -475,6 +475,8 @@ class Dataset:
             return origin_prompts
 
         def _prompt_len(prompt) -> int:
+            if prompt is None:
+                return 0
             if isinstance(prompt, str):
                 return len(prompt)
             # list of message dicts — sum up all text content
