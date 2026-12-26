@@ -325,6 +325,7 @@ Watch for:
 | --- | --- |
 | `rollout/completed_count` | trajectories collected this step; equals `num_prompts_per_step × num_trajectories_per_prompt` |
 | `rollout/reward_mean` | mean reward |
+| `rollout/turns_clip_ratio` | Fraction of trajectories that reach or exceed their data source's configured turn limit. The sampler reads `agent.step_limit` for mini-swe, `agent.max_iterations` for gsm8k and countdown, and `agent.max_turns` otherwise. Missing or nonpositive limits count as unclipped. |
 | `train/pg_loss`, `train/entropy` | training loss and entropy |
 | `timing/*` | per-phase timings |
 

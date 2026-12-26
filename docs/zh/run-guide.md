@@ -317,6 +317,7 @@ tail -f log/trainer_*.log
 | --- | --- |
 | `rollout/completed_count` | 本 step 收齐的轨迹数，应等于 `num_prompts_per_step × num_trajectories_per_prompt` |
 | `rollout/reward_mean` | 平均奖励 |
+| `rollout/turns_clip_ratio` | 轮数达到或超过所在数据源配置上限的轨迹占比。mini-swe 使用 `agent.step_limit`，gsm8k 和 countdown 使用 `agent.max_iterations`，其余使用 `agent.max_turns`。未配置上限或上限不大于 0 时，该数据源的轨迹均按未触及上限统计。 |
 | `train/pg_loss`、`train/entropy` | 训练 loss、熵 |
 | `timing/*` | 各阶段耗时 |
 
