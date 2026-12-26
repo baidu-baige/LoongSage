@@ -36,6 +36,7 @@ class RolloutWorker(ABC):
         base_gpu_id: int | None = None,
         engine_args: dict | None = None,
         num_gpus_per_replica: int | None = None,
+        rank_offset: int = 0,
     ):
         """Initialize the inference engine actor.
 
@@ -46,6 +47,7 @@ class RolloutWorker(ABC):
             base_gpu_id: The base GPU ID for this engine.
             engine_args: inference engine server arguments.
             num_gpus_per_replica: Number of GPUs per replica.
+            rank_offset: Starting global rank of this engine's replica group.
         """
         self.config = config
         self.rank = rank
@@ -54,6 +56,7 @@ class RolloutWorker(ABC):
         self.engine_args = engine_args or {}
         logging_utils.configure_logger(level=config.log_level)
         self.num_gpus_per_replica = num_gpus_per_replica
+        self.rank_offset = rank_offset
         # Tracks whether the prefix/KV cache has already been flushed for the current
         # weight version. Set when the offload path flushes; consumed and cleared by the
         # next weight update so each version flushes exactly once. See release_memory_occupation
