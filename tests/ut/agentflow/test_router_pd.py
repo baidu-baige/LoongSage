@@ -57,6 +57,7 @@ def make_client(
     router: Router,
     upstream_body: dict | bytes | None = None,
     state_sink: dict | None = None,
+    prompt_len: int | None = None,
 ) -> httpx.AsyncClient:
     """In-process ASGI client, optionally pre-seeding ``request.state.upstream_body``.
 
@@ -64,7 +65,7 @@ def make_client(
     how the handover of the prefill body through ``request.state`` is observed.
     """
     app = router.app
-    if upstream_body is not None or state_sink is not None:
+    if upstream_body is not None or state_sink is not None or prompt_len is not None:
         body_bytes = (
             upstream_body
             if isinstance(upstream_body, bytes) or upstream_body is None
@@ -80,6 +81,8 @@ def make_client(
                     scope.setdefault("state", {})
                     if body_bytes is not None:
                         scope["state"]["upstream_body"] = body_bytes
+                    if prompt_len is not None:
+                        scope["state"]["prompt_len"] = prompt_len
                 try:
                     return await self.inner(scope, receive, send)
                 finally:
@@ -136,7 +139,13 @@ def worker_response(status_code: int = 200, body: bytes = b'{"text": "ok"}') -> 
 
 
 @asynccontextmanager
-async def pd_proxy_client(router: Router, *, upstream_body, replies: dict):
+async def pd_proxy_client(
+    router: Router,
+    *,
+    upstream_body,
+    replies: dict,
+    prompt_len: int | None = None,
+):
     """Yield ``(client, calls, state)`` with per-worker ``/generate`` replies.
 
     ``replies`` maps a URL prefix to a response, an exception to raise, or an async
@@ -145,7 +154,9 @@ async def pd_proxy_client(router: Router, *, upstream_body, replies: dict):
     ``request`` records the call and plays the reply back.
     """
     state: dict = {}
-    async with make_client(router, upstream_body=upstream_body, state_sink=state) as client:
+    async with make_client(
+        router, upstream_body=upstream_body, state_sink=state, prompt_len=prompt_len
+    ) as client:
         calls: list[tuple[str, bytes]] = []
 
         @asynccontextmanager
@@ -398,6 +409,33 @@ class TestBootstrapInjection:
         assert prefill_body["routed_experts_start_len"] == 2
 
     @pytest.mark.asyncio
+    async def test_decode_uses_expanded_prompt_len_when_provided(self):
+        """Multimodal requests send folded input_ids; decode must start at expanded prompt_len."""
+        router = make_pd_router()
+        await register_pair(router)
+        slots = router._select_slots(build_request_id("traj-001", 0))
+        body = json.dumps(
+            {
+                "input_ids": [1, 2, 3],
+                "rid": "r",
+                "return_routed_experts": True,
+                "routed_experts_start_len": 2,
+            }
+        ).encode()
+
+        decode_body = json.loads(
+            router._inject(body, slots, worker_type="decode", room=1, prompt_len=600)
+        )
+        prefill_body = json.loads(
+            router._inject(body, slots, worker_type="prefill", room=1, prompt_len=600)
+        )
+
+        assert decode_body["routed_experts_start_len"] == 600
+        assert prefill_body["routed_experts_start_len"] == 2
+        assert decode_body["input_ids"] == [1, 2, 3]
+        assert prefill_body["input_ids"] == [1, 2, 3]
+
+    @pytest.mark.asyncio
     async def test_unparseable_body_raises_under_pd(self):
         """Without the triple the request would hang, so a warning is not enough."""
         router = make_pd_router()
@@ -436,6 +474,30 @@ class TestPdFanOut:
         ]
         # The prefill reply is handed to the parser middleware, not to the agent.
         assert state["prefill_body"] == b'{"text": "prefill"}'
+
+    @pytest.mark.asyncio
+    async def test_proxy_forwards_state_prompt_len_to_decode_routed_experts_start_len(self):
+        """proxy() forwards request.state.prompt_len into decode's routed_experts_start_len."""
+        router = make_pd_router()
+        await register_pair(router)
+        replies = {
+            "http://p1:2000": worker_response(body=b'{"text": "prefill"}'),
+            "http://d1:2000": worker_response(body=b'{"text": "decode"}'),
+        }
+        upstream = {
+            "input_ids": [1, 2, 3],
+            "return_routed_experts": True,
+            "routed_experts_start_len": 0,
+        }
+        async with pd_proxy_client(
+            router, upstream_body=upstream, replies=replies, prompt_len=600
+        ) as (client, calls, _state):
+            result = await client.post("/traj-001/0/v1/chat/completions")
+
+        assert result.status_code == status.HTTP_200_OK
+        by_url = {url: json.loads(body) for url, body in calls}
+        assert by_url["http://p1:2000/generate"]["routed_experts_start_len"] == 0
+        assert by_url["http://d1:2000/generate"]["routed_experts_start_len"] == 600
 
     @pytest.mark.asyncio
     async def test_prefill_non_2xx_returns_502_and_aborts_decode(self):
