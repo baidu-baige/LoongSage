@@ -52,7 +52,7 @@ class RLCD2Reward(RewardFunction):
     async def score_thought(self, label: dict, text: str, completion_tokens: int, finish_reason: str | None) -> Reward:
         """Reward of one thought. ``text`` is what the policy generated after the forced prefix."""
         ended = "budget" if finish_reason == "length" else "closed"
-        tau_tokens = completion_tokens - (1 if ended == "closed" else 0)
+        tau_tokens = max(0, completion_tokens - (1 if ended == "closed" else 0))
         qtype, k = label["type"], int(label["k"])
         t, p0 = label["target"], label["p0"]
         gold = _argmax(t)

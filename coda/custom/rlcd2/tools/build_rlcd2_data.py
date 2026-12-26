@@ -56,19 +56,24 @@ scorer_mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(scorer_mod)
 
 
+def _norm_key(key: object, qtype: str) -> str:
+    s = str(key)
+    if qtype == "noul":
+        return {"yes": "true", "no": "false"}.get(s.lower(), s.lower())
+    return s
+
+
 def target_vector(item: dict, option_ids: list[str], qtype: str) -> list[float] | None:
     """Target distribution over the options in prompt order: one-hot gold, or the soft label."""
     if item.get("soft"):
-        soft = {str(k): float(v) for k, v in item["soft"].items()}
+        soft = {_norm_key(k, qtype): float(v) for k, v in item["soft"].items()}
         t = [soft.get(i, 0.0) for i in option_ids]
         s = sum(t)
         return [v / s for v in t] if s > 0 else None
     gold = item.get("gold")
     if gold is None:
         return None
-    gold = str(gold)
-    if qtype == "noul":
-        gold = {"yes": "true", "no": "false"}.get(gold.lower(), gold.lower())
+    gold = _norm_key(gold, qtype)
     if gold not in option_ids:
         return None
     return [1.0 if i == gold else 0.0 for i in option_ids]
