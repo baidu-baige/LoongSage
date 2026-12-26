@@ -35,6 +35,10 @@ def _unify_fractions(text: str) -> str:
     return text.replace("\\dfrac", "\\frac").replace("\\tfrac", "\\frac")
 
 
+# Sizing commands only change how a bracket is drawn. `\leftarrow` is another command.
+_BRACKET_SIZE = re.compile(r"\\(?:left|right)(?![A-Za-z])")
+
+
 _MAX_SYMBOLIC_LEN = 120  # longer answers are never parsed symbolically (bounds sympy work)
 _MAX_CARETS = 2
 _SYMBOLIC_CHARS = re.compile(r"[0-9A-Za-z+\-*/().\s]*")
@@ -351,7 +355,7 @@ def _same_answer(pred: str, gt: str) -> bool:
     """
     pred = _drop_variable_approx(pred, gt)
     pred = _drop_unit(pred, gt)
-    pred, gt = (normalize_final_answer(_unify_fractions(s)) for s in (pred, gt))
+    pred, gt = (normalize_final_answer(_unify_fractions(_BRACKET_SIZE.sub("", s))) for s in (pred, gt))
     if pred == gt:
         return True
     try:
