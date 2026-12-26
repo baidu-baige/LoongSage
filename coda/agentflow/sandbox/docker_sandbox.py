@@ -146,7 +146,7 @@ class DockerSandboxClient(SandboxClient):
             and ``error`` then holds a human-readable reason for the agent.
         """
         cwd = workdir or self.working_dir
-        full_cmd = f"cd {shlex.quote(cwd)} && timeout {self.timeout} {command}"
+        full_cmd = f"cd {shlex.quote(cwd)} && timeout {self.timeout} bash -c {shlex.quote(command)}"
         logger.debug(f"[{sandbox_id[:12]}] {full_cmd}")
 
         timeout_message = f"Command timed out after {self.timeout}s"
