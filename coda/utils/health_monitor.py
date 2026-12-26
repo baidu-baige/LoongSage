@@ -75,6 +75,7 @@ class RolloutHealthMonitor:
         logger.info("Starting RolloutHealthMonitor...")
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
+        self._pause_event.set()
         self._thread = threading.Thread(
             target=self._health_monitor_loop,
             name="RolloutHealthMonitor",
@@ -101,10 +102,10 @@ class RolloutHealthMonitor:
             logging.warning("Rollout health monitor thread did not terminate within %.1fs", timeout)
         else:
             logger.info("RolloutHealthMonitor stopped.")
+            self._stop_event = None
+            self._pause_event = None
 
         self._thread = None
-        self._stop_event = None
-        self._pause_event = None
         self._is_checking_enabled = False
 
     def pause(self) -> None:
