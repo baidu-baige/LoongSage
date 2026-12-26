@@ -531,12 +531,19 @@ class TestStatMetrics:
         assert metrics["rollout/llm_response_length_max"] == 3
         assert metrics["rollout/llm_response_length_min"] == 3
 
-    def test_stat_metrics_turns_clip_ratio(self):
-        """Test _stat_metrics reports turns_clip_ratio against agent.max_turns."""
+    @pytest.mark.parametrize("agent", [
+        {"name": None, "max_turns": 3},
+        {"name": "bcp", "max_turns": 3},
+        {"name": "mini-swe", "step_limit": 3},
+        {"name": "gsm8k", "max_iterations": 3},
+        {"name": "countdown", "max_iterations": 3},
+    ])
+    def test_stat_metrics_turns_clip_ratio(self, agent):
+        """Count trajectories that reach or exceed the configured agent turn limit."""
         from coda.controller.rollout_sampler import RolloutSampler
 
         config = make_minimal_config()
-        config.data_sources[0].agent.max_turns = 3
+        config.data_sources[0].agent = agent
         sampler = RolloutSampler(config, Mock(), Mock())
         traj_group = TrajectoryGroup(
             prompt_id="prompt_0",
@@ -553,11 +560,20 @@ class TestStatMetrics:
         # num_turns >= 3 for two of four trajectories.
         assert sampler.metrics[0]["rollout/turns_clip_ratio"] == pytest.approx(0.5)
 
-    def test_stat_metrics_turns_clip_ratio_zero_without_max_turns(self):
-        """Data sources without agent.max_turns never count as turn-clipped."""
+    @pytest.mark.parametrize("agent", [
+        {"name": None},
+        {"name": "mini-swe", "step_limit": 0},
+        {"name": "gsm8k", "max_iterations": -1},
+        {"name": "countdown"},
+        {"name": "custom", "step_limit": 2, "max_iterations": 2},
+    ])
+    def test_stat_metrics_turns_clip_ratio_without_positive_limit(self, agent):
+        """Only a positive, explicit model-turn limit counts."""
         from coda.controller.rollout_sampler import RolloutSampler
 
-        sampler = RolloutSampler(make_minimal_config(), Mock(), Mock())
+        config = make_minimal_config()
+        config.data_sources[0].agent = agent
+        sampler = RolloutSampler(config, Mock(), Mock())
         traj_group = TrajectoryGroup(
             prompt_id="prompt_0",
             trajectories=[
@@ -714,8 +730,10 @@ class TestPerDsMetrics:
         cfg = self._make_config()
         # response_len for the test trajectory is len(rollout_log_probs) == 5.
         cfg.data_sources[0].max_response_len_per_trajectory = 4
-        cfg.data_sources[0].agent.max_turns = 3
+        cfg.data_sources[0].agent = {"name": "bcp", "max_turns": 3}
         cfg.data_sources[1].max_response_len_per_trajectory = 1024
+        # A shared max_turns may be inherited even though mini-swe uses step_limit.
+        cfg.data_sources[1].agent = {"name": "mini-swe", "max_turns": 3, "step_limit": 4}
         sampler = RolloutSampler(cfg, Mock(), Mock())
 
         sampler._stat_metrics(self._make_group("prompt_0", 0, [0.5, 0.5], num_turns=3), step=0)
@@ -724,6 +742,7 @@ class TestPerDsMetrics:
         metrics = sampler.metrics[0]
         assert metrics["rollout_per_ds/ds0_response_length_clip_ratio"] == pytest.approx(1.0)
         assert metrics["rollout_per_ds/ds1_response_length_clip_ratio"] == pytest.approx(0.0)
+        assert metrics["rollout/turns_clip_ratio"] == pytest.approx(0.5)
         assert metrics["rollout_per_ds/ds0_turns_clip_ratio"] == pytest.approx(1.0)
         assert metrics["rollout_per_ds/ds1_turns_clip_ratio"] == pytest.approx(0.0)
         assert metrics["rollout_per_ds/ds0_num_turns_max"] == 3

@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 # Key prefixes forwarded from RolloutSampler.metrics to the tracking backend.
 _TRACKED_PREFIXES = ("rollout/", "rollout_per_ds/")
 
+# These agents use their own turn budget even if the data source inherits max_turns.
+_TURN_LIMIT_KEYS = {"mini-swe": "step_limit", "gsm8k": "max_iterations", "countdown": "max_iterations"}
+
 
 def _ds_bucket() -> dict:
     """Raw per-step metric accumulators for a single data source."""
@@ -88,7 +91,9 @@ def _accumulate_ds_metrics(bucket: dict, traj_group: TrajectoryGroup, data_sourc
         if max_response > 0 and response_len >= max_response:
             bucket["response_clipped"] += 1
 
-        max_turns = int(ds_cfg.get("agent", {}).get("max_turns") or 0)
+        agent = ds_cfg.get("agent") or {}
+        limit_key = _TURN_LIMIT_KEYS.get(agent.get("name"), "max_turns")
+        max_turns = int(agent.get(limit_key) or 0)
         if max_turns > 0 and t.num_turns >= max_turns:
             bucket["turn_clipped"] += 1
 
