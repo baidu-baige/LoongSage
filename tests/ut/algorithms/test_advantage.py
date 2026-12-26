@@ -131,6 +131,18 @@ def test_masked_whiten_all_masked_raises(single_rank):
         masked_whiten([torch.tensor([1.0, 2.0])], [torch.zeros(2)])
 
 
+def test_masked_whiten_large_constant_no_nan(single_rank):
+    """Large constant advantages must not produce NaN from float32 variance cancellation."""
+    advs = [torch.full((10000,), 100.3, dtype=torch.float32)]
+    masks = [torch.ones(10000, dtype=torch.float32)]
+    out = masked_whiten(advs, masks)
+
+    assert len(out) == 1
+    assert out[0].dtype == torch.float32
+    assert torch.isfinite(out[0]).all()
+    assert torch.allclose(out[0], torch.zeros_like(out[0]), atol=1e-5)
+
+
 def _algo_config(**overrides):
     cfg = {
         "advantage_estimator": "grpo",

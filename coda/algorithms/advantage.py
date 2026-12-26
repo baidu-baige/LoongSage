@@ -198,8 +198,9 @@ def masked_whiten(advantages: list[torch.Tensor], masks: list[torch.Tensor]) -> 
     from megatron.core import parallel_state as mpu  # Lazy: megatron may be absent.
 
     flat = torch.cat(advantages).float()
-    mask = torch.cat(masks).to(device=flat.device, dtype=torch.float32)
-    stats = torch.stack([(flat * mask).sum(), (flat * flat * mask).sum(), mask.sum()])
+    flat_f64 = flat.to(dtype=torch.float64)
+    mask = torch.cat(masks).to(device=flat.device, dtype=torch.float64)
+    stats = torch.stack([(flat_f64 * mask).sum(), (flat_f64 * flat_f64 * mask).sum(), mask.sum()])
     dist.all_reduce(stats, group=mpu.get_data_parallel_group())
     total, total_sq, count = stats.tolist()
     if count == 0:
@@ -209,7 +210,8 @@ def masked_whiten(advantages: list[torch.Tensor], masks: list[torch.Tensor]) -> 
     var = total_sq / count - mean ** 2
     if count >= 2:
         var = var * count / (count - 1)
-    whitened = (flat - mean) * torch.rsqrt(torch.tensor(var + 1e-8, device=flat.device))
+    var = max(var, 0.0)
+    whitened = (flat - mean) * torch.rsqrt(torch.tensor(var + 1e-8, device=flat.device, dtype=flat.dtype))
     return list(whitened.split([a.numel() for a in advantages]))
 
 
