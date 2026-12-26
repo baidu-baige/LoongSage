@@ -53,6 +53,25 @@ from coda.backends.megatron.mixed_precision import KeepFP32Module
 logger = logging.getLogger(__name__)
 
 
+def _freeze_moe_router(model_chunks):
+    """Pre-wrap hook that freezes MoE router weights and expert bias updates."""
+    frozen_modules = 0
+    frozen_params = 0
+    for chunk in model_chunks:
+        for name, module in chunk.named_modules():
+            if name == "router" or name == "mlp.router" or name.endswith(".mlp.router"):
+                for param in module.parameters():
+                    param.requires_grad_(False)
+                    frozen_params += 1
+                if hasattr(module, "frozen_expert_bias"):
+                    module.frozen_expert_bias = True
+                frozen_modules += 1
+    logger.info(
+        f"Froze MoE router: {frozen_modules} router modules, {frozen_params} parameters"
+    )
+    return model_chunks
+
+
 class MegatronTrainWorker(TrainWorker):
     """Megatron-Core base for trainable per-GPU Ray actors (actor / critic)."""
 
@@ -227,6 +246,14 @@ class MegatronTrainWorker(TrainWorker):
         for k, v in convert_overrides(OmegaConf.to_container(config.megatron.model), hints).items():
             setattr(model_config, k, v)
         self._configure_provider(model_config)
+        if config.trainer.get("freeze_moe_router", False):
+            if hasattr(model_config, "moe_router_bias_update_rate"):
+                model_config.moe_router_bias_update_rate = 0.0
+            if hasattr(model_config, "transformer") and hasattr(
+                model_config.transformer, "moe_router_bias_update_rate"
+            ):
+                model_config.transformer.moe_router_bias_update_rate = 0.0
+            model_config.pre_wrap_hooks.append(_freeze_moe_router)
         self.model = self.bridge.get_model(
             model_config,
             load_weights=not has_checkpoint,
