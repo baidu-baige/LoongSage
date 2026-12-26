@@ -300,7 +300,7 @@ class VocabParallelTopkJSD(torch.autograd.Function):
         dist.all_reduce(tmp, op=dist.ReduceOp.SUM, group=tp_group)
         per_token_jsd = tmp + one_minus_beta * kl_Q_M_rest
 
-        ctx.save_for_backward(Q_full, P_topk, topk_idx_local)
+        ctx.save_for_backward(Q_full, P_topk, topk_idx_local, topk_in_vocab)
         ctx.beta = beta
         return per_token_jsd
 
@@ -311,7 +311,7 @@ class VocabParallelTopkJSD(torch.autograd.Function):
         d/dz_j JSD = (1-beta) * Q_j * (A_j - KL(Q||M)), where A_j = log(Q_j/M_j).
         For non-topk positions, A_j = -log(1-beta) (since M_j = (1-beta)*Q_j).
         """
-        Q_full, P_topk, topk_idx_local = ctx.saved_tensors
+        Q_full, P_topk, topk_idx_local, topk_in_vocab = ctx.saved_tensors
         beta = ctx.beta
         one_minus_beta = 1.0 - beta
         eps = 1e-10
@@ -324,8 +324,7 @@ class VocabParallelTopkJSD(torch.autograd.Function):
         Q_full_2d = Q_full.view(-1, partition_vocab_size)
         row = torch.arange(Q_full_2d.size(0), device=Q_full_2d.device)
         Q_topk = Q_full_2d[row.unsqueeze(-1), topk_idx_local.view(-1, topk)].view_as(P_topk)
-        topk_mask = P_topk > 0
-        Q_topk = torch.where(topk_mask, Q_topk, torch.zeros_like(Q_topk))
+        Q_topk = torch.where(topk_in_vocab, Q_topk, torch.zeros_like(Q_topk))
 
         M_topk = beta * P_topk + one_minus_beta * Q_topk
         logQ_topk = torch.log(Q_topk + eps)
@@ -346,8 +345,9 @@ class VocabParallelTopkJSD(torch.autograd.Function):
         A_topk = logQ_topk - logM_topk
         A_2d = A.view(-1, partition_vocab_size)
         idx_2d = topk_idx_local.view(-1, topk)
-        row2 = torch.arange(A_2d.size(0), device=A_2d.device).unsqueeze(-1)
-        A_2d[row2, idx_2d] = A_topk.view(-1, topk)
+        in_vocab_2d = topk_in_vocab.view(-1, topk)
+        row2 = torch.arange(A_2d.size(0), device=A_2d.device).unsqueeze(-1).expand_as(idx_2d)
+        A_2d[row2[in_vocab_2d], idx_2d[in_vocab_2d]] = A_topk.view(-1, topk)[in_vocab_2d]
 
         # d/dz JSD = (1-beta) * Q * (A - KL(Q||M))
         grad_input = one_minus_beta * Q_full * (A - KL_Q_M.unsqueeze(-1))

@@ -501,7 +501,7 @@ def get_data_iterator(
         # individual microbatches could exceed the token budget and risk OOM.
         num_microbatches_tensor = torch.clamp(
             num_microbatches_tensor // microbatch_group_size_per_vp_stage * microbatch_group_size_per_vp_stage,
-            min=1,
+            min=microbatch_group_size_per_vp_stage,
         )
 
     num_microbatches_list = num_microbatches_tensor.tolist()
