@@ -41,7 +41,7 @@ def create_reward_fn(reward_config: Mapping[str, Any] | None) -> RewardFunction 
         return None
 
     cls = get_reward_class(name)
-    if reward_config["group_rm"]:
+    if reward_config.get("group_rm"):
         if cls.group_rm is RewardFunction.group_rm:
             raise ValueError(f"reward '{name}' has group_rm=true but does not implement group_rm")
         if not inspect.iscoroutinefunction(cls.group_rm):

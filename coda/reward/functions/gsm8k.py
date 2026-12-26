@@ -102,9 +102,15 @@ class GSM8KReward(RewardFunction):
         """Compute reward by comparing the last assistant answer to the label."""
         logger.info(f"GSM8KReward.__call__ label is : {label}")
         if isinstance(label, dict):
-            ground_truth_str = label.get("value", "") or label.get("answer", "")
+            raw_gt = next(
+                (label[k] for k in ("value", "answer") if label.get(k) is not None and str(label[k]) != ""),
+                None,
+            )
+            ground_truth_str = str(raw_gt) if raw_gt is not None else ""
         elif isinstance(label, str):
             ground_truth_str = label
+        elif isinstance(label, (int, float)) and not isinstance(label, bool):
+            ground_truth_str = str(label)
         else:
             ground_truth_str = ""
         logger.info(f"GSM8KReward.__call__ ground_truth_str is : {ground_truth_str}")

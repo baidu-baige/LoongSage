@@ -71,6 +71,55 @@ class TestBcpReward(unittest.TestCase):
         self.assertAlmostEqual(reward.final_reward, 1.2)
         self.assertTrue(reward.is_correct)
 
+    def test_non_dict_tool_arguments_and_none_query_list(self):
+        messages = [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "search", "arguments": "null"}},
+                    {"id": "c2", "type": "function", "function": {"name": "search", "arguments": "[1, 2]"}},
+                    {"id": "c3", "type": "function", "function": {"name": "search", "arguments": json.dumps({"query_list": None})}},
+                    {"id": "c4", "type": "function", "function": {"name": "finish", "arguments": json.dumps(["not", "dict"])}},
+                ],
+            },
+        ]
+        reward = self.reward_fn(messages, {"ground_truth": "Boston"}, {})
+        self.assertAlmostEqual(reward.final_reward, 0.2)
+        self.assertFalse(reward.is_correct)
+
+    def test_unhashable_query_list_items(self):
+        def _search(query_list):
+            return {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_search",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": json.dumps({"query_list": query_list})},
+                }],
+            }
+
+        unique_msgs = [{"role": "user", "content": "q"}, _search([{"q": "a"}, {"q": "b"}]), _finish("Boston")]
+        self.assertAlmostEqual(self.reward_fn(unique_msgs, {"ground_truth": "Boston"}, {}).final_reward, 1.4)
+
+        dup_msgs = [{"role": "user", "content": "q"}, _search([{"q": "a"}, {"q": "a"}]), _finish("Boston")]
+        self.assertAlmostEqual(self.reward_fn(dup_msgs, {"ground_truth": "Boston"}, {}).final_reward, 1.2)
+
+    def test_non_dict_label_and_zero_ground_truth(self):
+        messages = [{"role": "user", "content": "q"}, _finish("0")]
+        self.assertAlmostEqual(self.reward_fn(messages, None, {}).final_reward, 0.2)
+        self.assertAlmostEqual(self.reward_fn(messages, 123, {}).final_reward, 0.2)
+
+        zero_gt = self.reward_fn(messages, {"ground_truth": 0}, {})
+        self.assertAlmostEqual(zero_gt.final_reward, 1.2)
+        self.assertTrue(zero_gt.is_correct)
+
+        zero_val = self.reward_fn(messages, {"ground_truth": None, "value": 0}, {})
+        self.assertAlmostEqual(zero_val.final_reward, 1.2)
+        self.assertTrue(zero_val.is_correct)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -211,7 +211,12 @@ class _SympyWorker:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
         )
-        if self._recv(_BOOT_TIMEOUT_S) != "ready":
+        try:
+            ready = self._recv(_BOOT_TIMEOUT_S)
+        except Exception:
+            self.kill()
+            raise
+        if ready != "ready":
             self.kill()
             raise RuntimeError("sympy worker failed to start")
 
