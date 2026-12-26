@@ -229,6 +229,18 @@ class TestBoxedMathVariableApprox(unittest.TestCase):
             with self.subTest(pred=pred, label=label):
                 self.assertEqual(_score(f"\\boxed{{{pred}}}", label).final_reward, 0.0)
 
+    def test_left_and_right_do_not_change_the_answer(self):
+        for pred, label in (
+            ("\\left(1, 2\\right)", "(1,2)"),
+            ("[0,1)", "\\left[0,1\\right)"),
+            ("\\left(3, \\frac{\\pi}{2}\\right)", "(3,\\frac{\\pi}{2})"),
+        ):
+            with self.subTest(pred=pred, label=label):
+                self.assertEqual(_score(f"\\boxed{{{pred}}}", label).final_reward, 1.0)
+        for pred, label in (("\\left(1,2\\right)", "(2,1)"), ("\\left(0,1\\right)", "[0,1]"), ("\\leftarrow", "arrow")):
+            with self.subTest(pred=pred, label=label):
+                self.assertEqual(_score(f"\\boxed{{{pred}}}", label).final_reward, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
