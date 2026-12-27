@@ -1071,3 +1071,29 @@ class TestConditionNotifyAll:
 
             assert queue.pop_group() is not None
             assert mock_notify_all.call_count == 5
+
+    def test_wait_for_group_wakes_blocked_producer(self):
+        queue = TrajQueue(group_sizes={0: 1}, maxsize=1)
+        queue.add(Trajectory(trajectory_id="t1", prompt_id="p1", prompt="one"))
+        waiting = threading.Event()
+        original_wait = queue._cond.wait
+
+        def signal_before_wait(timeout=None):
+            # The producer still holds the lock here, so the consumer cannot
+            # pop the first group until the producer actually starts waiting.
+            waiting.set()
+            return original_wait(timeout)
+
+        second = Trajectory(trajectory_id="t2", prompt_id="p2", prompt="two")
+        writer = threading.Thread(target=queue.add, args=(second,), daemon=True)
+        with patch.object(queue._cond, "wait", signal_before_wait):
+            writer.start()
+            try:
+                assert waiting.wait(timeout=2)
+                assert queue.wait_for_group(timeout=0).prompt_id == "p1"
+                writer.join(timeout=2)
+                assert not writer.is_alive(), "Producer still blocked after consuming the first group"
+                assert queue.wait_for_group(timeout=0).prompt_id == "p2"
+            finally:
+                queue.pop_all()
+                writer.join(timeout=2)
