@@ -257,6 +257,8 @@ class TrajQueue:
             while True:
                 result = self._find_and_pop_ready_group(will_collect)
                 if result is not None:
+                    if self.maxsize > 0:
+                        self._cond.notify_all()
                     return result
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
