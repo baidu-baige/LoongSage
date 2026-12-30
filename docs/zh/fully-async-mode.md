@@ -15,7 +15,7 @@ python -m coda.controller.trainer --config-name qwen3_30b_a3b/dapo_h20_1node \
 
 ## 1.关键参数
 
-下表汇总全异步开关、直接参与异步调度的参数，以及会影响 step 边界清理行为的相关参数。下文统一使用以下符号：`B` 表示 `data_sources[0].num_prompts_per_step`，`N` 表示 `data_sources[0].num_trajectories_per_prompt`，`M` 表示 `trainer.mini_batch_size`。
+下表汇总全异步开关、直接参与异步调度的参数，以及会影响 step 边界清理行为的相关参数。下文统一使用以下符号：`B_i` 表示 `data_sources[i].num_prompts_per_step`，`N_i` 表示 `data_sources[i].num_trajectories_per_prompt`（单数据源时简记为 `B` 与 `N`），`M` 表示 `trainer.mini_batch_size`。
 
 | 参数 | 默认值 | 说明 | 约束或建议 |
 | --- | ---: | --- | --- |
@@ -24,9 +24,9 @@ python -m coda.controller.trainer --config-name qwen3_30b_a3b/dapo_h20_1node \
 | `fully_async.stale_steps` | `0` | 跨度上限，单位是权重版本（每个训练 step 更新一次）；同时决定流水线容量。三种内置策略都会使用该值。 | <font color="red">**必须是 `>= 0` 的整数**</font>，启动时校验，小数会报错。 |
 | `colocate` | `true` | rollout 与 trainer 是否复用同一组 GPU。 | 全异步必须设置为 `false`，因此集群需要同时容纳 trainer GPU 与 rollout GPU。 |
 | `run_mode` | `default` | 运行入口模式。 | 全异步仅支持 `default`，不支持 `train-only` 或 `rollout-only`。 |
-| `data_sources` | `[${data_source}]` | 实际参与运行的数据源列表。 | 当前全异步仅支持一个数据源。 |
-| `data_source.num_prompts_per_step` | `64` | 每个训练 step 计划消费的 prompt group 数量 `B`，也是滑动窗口的基准批量。每个 group 包含 `N` 条 trajectory。 | `B × N` 必须能被 `M` 整除，否则会报错。 |
-| `trainer.mini_batch_size` | `64` | 每次 optimizer step 消费的 trajectory 数。trainer 每个 step 从 `StalenessGuard` 取出全部 `B` 个 group，只发起一次训练，由 worker 切成 `(B × N) / M` 个 mini-batch，和同步模式一致。 | `(B × N) % M == 0`（启动时校验）。 |
+| `data_sources` | `[${data_source}]` | 实际参与运行的数据源列表。 | 支持多数据源（可各自配置 agent/reward/sandbox）；每个数据源维护独立的 `StalenessGuard` 与窗口策略（`capacity = B_i * (1 + stale_steps)`），每个 step 按各自的 `B_i = data_sources[i].num_prompts_per_step` 取出对应数量。 |
+| `data_source.num_prompts_per_step` | `64` | 每个数据源计划在每个训练 step 消费的 prompt group 数量 `B_i`，也是该数据源滑动窗口的基准批量。每个 group 包含 `N_i` 条 trajectory。 | 所有数据源的 trajectory 总数 `sum(B_i × N_i)` 必须能被 `M` 整除（单数据源时即 `(B × N) % M == 0`），否则会报错。 |
+| `trainer.mini_batch_size` | `64` | 每次 optimizer step 消费的 trajectory 数。trainer 每个 step 从各数据源的 `StalenessGuard` 分别取出 `B_i` 个 group，只发起一次训练，由 worker 切成 `sum(B_i × N_i) / M` 个 mini-batch，和同步模式一致。 | `sum(B_i × N_i) % M == 0`（启动时校验）。 |
 | `trainer.num_nodes`、`trainer.num_gpus_per_node` | `1`、`8` | 定义常驻的训练 GPU 池。 | 训练 GPU 总数为两者的乘积，且不与 rollout 复用。 |
 | `rollout.num_gpus_per_node`、`rollout.sglang_replicas.*` | 见默认配置 | 定义常驻的 SGLang GPU 池、replica 数量以及每个 replica 的 GPU 数。 | rollout 总 GPU 数按各 replica 类型的 `num_nodes × rollout.num_gpus_per_node` 求和。 |
 | `rollout.sampler.num_oversample` | `0` | 同步动态采样使用的额外派发量。 | 全异步必须为 `0`；额外的在途容量统一由 `stale_steps` 控制。 |

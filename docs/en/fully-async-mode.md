@@ -15,7 +15,7 @@ For a complete, runnable 2-node fully-async recipe (one training node + one roll
 
 ## 1. Key Parameters
 
-The table below summarizes the fully-async switch, parameters directly involved in async scheduling, and related parameters that affect step-boundary cleanup behavior. The following symbols are used throughout: `B` denotes `data_sources[0].num_prompts_per_step`, `N` denotes `data_sources[0].num_trajectories_per_prompt`, and `M` denotes `trainer.mini_batch_size`.
+The table below summarizes the fully-async switch, parameters directly involved in async scheduling, and related parameters that affect step-boundary cleanup behavior. The following symbols are used throughout: `B_i` denotes `data_sources[i].num_prompts_per_step`, `N_i` denotes `data_sources[i].num_trajectories_per_prompt` (for a single data source, written `B` and `N`), and `M` denotes `trainer.mini_batch_size`.
 
 | Parameter | Default | Description | Constraints or Recommendations |
 | --- | ---: | --- | --- |
@@ -24,9 +24,9 @@ The table below summarizes the fully-async switch, parameters directly involved 
 | `fully_async.stale_steps` | `0` | Span bound in weight versions (weights update once per training step); it also determines the pipeline capacity. All three built-in strategies use this value. | <font color="red">**Must be an integer `>= 0`**</font>; validated at startup, a fractional value raises an error. |
 | `colocate` | `true` | Whether rollout and trainer share the same GPU pool. | Must be set to `false` for fully-async, so the cluster needs to host both trainer GPUs and rollout GPUs. |
 | `run_mode` | `default` | Entry mode. | Fully-async only supports `default`; `train-only` and `rollout-only` are not supported. |
-| `data_sources` | `[${data_source}]` | The list of data sources actually used. | Fully-async currently supports only a single data source. |
-| `data_source.num_prompts_per_step` | `64` | The number of prompt groups `B` planned to be consumed per training step, and also the base batch size of the sliding window. Each group contains `N` trajectories. | `B × N` must be divisible by `M`, otherwise an error is raised. |
-| `trainer.mini_batch_size` | `64` | Trajectories per optimizer step. Each step the trainer fetches all `B` groups from the `StalenessGuard` and issues one training call; the worker splits it into `(B × N) / M` mini-batches, exactly as in synchronous mode. | `(B × N) % M == 0` (validated at startup). |
+| `data_sources` | `[${data_source}]` | The list of data sources actually used. | Supports multiple data sources (each with its own agent/reward/sandbox config); each source maintains its own `StalenessGuard` and window policy (`capacity = B_i * (1 + stale_steps)`) and contributes `B_i = data_sources[i].num_prompts_per_step` groups per step. |
+| `data_source.num_prompts_per_step` | `64` | The number of prompt groups `B_i` planned to be consumed per training step from each data source, and also the base batch size of its sliding window. Each group contains `N_i` trajectories. | Total trajectories across all data sources (`sum(B_i × N_i)`) must be divisible by `M` (for a single source, `(B × N) % M == 0`), otherwise an error is raised. |
+| `trainer.mini_batch_size` | `64` | Trajectories per optimizer step. Each step the trainer fetches `B_i` groups from each data source's `StalenessGuard` and issues one training call; the worker splits the combined trajectories into `sum(B_i × N_i) / M` mini-batches, exactly as in synchronous mode. | `sum(B_i × N_i) % M == 0` (validated at startup). |
 | `trainer.num_nodes`, `trainer.num_gpus_per_node` | `1`, `8` | Defines the resident training GPU pool. | The total training GPU count is their product and is not shared with rollout. |
 | `rollout.num_gpus_per_node`, `rollout.sglang_replicas.*` | See default config | Defines the resident SGLang GPU pool, the number of replicas, and the GPU count per replica. | Total rollout GPU count is the sum of `num_nodes × rollout.num_gpus_per_node` for each replica type. |
 | `rollout.sampler.num_oversample` | `0` | Additional dispatch amount used by synchronous dynamic sampling. | Must be `0` in fully-async; additional in-flight capacity is uniformly controlled by `stale_steps`. |

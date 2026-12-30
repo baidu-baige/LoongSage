@@ -176,13 +176,20 @@ class RolloutSampler:
         self.timeout = config.rollout.sampler.timeout
         self.metrics = {}
         self.is_fully_async = config.fully_async.enable
-        # Staleness scheduler, fully-async only.
+        # Staleness schedulers keyed by ds_index, fully-async only.
         self._staleness: Optional[StalenessGuard] = None
+        self._staleness_guards: dict[int, StalenessGuard] = {}
+        self._policies: dict[int, WindowPolicy] = {}
 
         if self.is_fully_async:
-            # The trainer pulls one whole step per call (fully_async supports a
-            # single data source); mini-batches are split inside the train worker.
-            self._groups_per_step = int(config.data_sources[0].num_prompts_per_step)
+            # The trainer pulls one whole step per call, taking each data source's
+            # quota from its own StalenessGuard; mini-batches are split inside the
+            # train worker.
+            self._groups_per_step_by_ds: dict[int, int] = {
+                ds_index: int(ds_cfg.num_prompts_per_step)
+                for ds_index, ds_cfg in enumerate(config.data_sources)
+            }
+            self._groups_per_step = sum(self._groups_per_step_by_ds.values())
             self._stopped = False
             self._run_gate = threading.Event()
             self._run_gate.set()  # initially not paused
@@ -199,28 +206,65 @@ class RolloutSampler:
             # Original None. If any thread encounter an error, pass it to trainer via this.
             self._fatal_error: Optional[BaseException] = None
 
-            # The policy picks how much to dispatch; the guard caps it by the stale bound.
-            self._policy: Optional[WindowPolicy] = None
-            self._staleness = StalenessGuard(
-                batch_size=self._groups_per_step,
-                stale_steps=config.fully_async.stale_steps,
-                capacity=self._groups_per_step * (1 + config.fully_async.stale_steps),
-                is_stopped=self.is_stopped,
-            )
+            # One policy + guard per data source so sources keep exact step
+            # proportions and cannot starve each other or violate staleness bounds.
+            stale_steps = int(config.fully_async.stale_steps)
+            self._staleness_guards = {
+                ds_index: StalenessGuard(
+                    batch_size=batch_size,
+                    stale_steps=stale_steps,
+                    capacity=batch_size * (1 + stale_steps),
+                    is_stopped=self.is_stopped,
+                )
+                for ds_index, batch_size in self._groups_per_step_by_ds.items()
+            }
+            if len(self._staleness_guards) == 1:
+                self._staleness = self._staleness_guards[0]
 
             # Background thread that continuously scans traj_queue for complete groups
             self._collector_thread = threading.Thread(target=self._collect_groups_loop, daemon=True)
+
+    @property
+    def _policy(self) -> Optional["WindowPolicy"]:
+        """Single-data-source window policy accessor (backward compatible)."""
+        return self._policies.get(0)
+
+    @_policy.setter
+    def _policy(self, policy: Optional["WindowPolicy"]) -> None:
+        if policy is None:
+            self._policies.pop(0, None)
+        else:
+            self._policies[0] = policy
 
     def _will_collect(self, group: dict) -> bool:
         """Collection gate. Runs under TrajQueue's lock, so it must not take the guard's lock."""
         if any(traj.status == TrajectoryStatus.ABORTED or traj.is_eval for traj in group.values()):
             return False
-        prompt_id = next(iter(group.values())).prompt_id
-        return self._staleness.may_collect(self._policy, prompt_id)
+        first = next(iter(group.values()))
+        return self._staleness_guards[first.ds_index].may_collect(
+            self._policies[first.ds_index], first.prompt_id
+        )
+
+    def _find_ds_for_prompt(self, prompt_id: str) -> Optional[int]:
+        """Return the ds_index whose StalenessGuard tracks ``prompt_id``, or None."""
+        for ds_index, guard in self._staleness_guards.items():
+            if guard.has_entry(prompt_id):
+                return ds_index
+        return None
 
     def on_step_trained(self, prompt_ids) -> None:
         """Free the step's slots; call even if training failed."""
-        self._staleness.mark_trained(prompt_ids)
+        if len(self._staleness_guards) == 1:
+            self._staleness_guards[0].mark_trained(prompt_ids)
+            return
+        by_ds: dict[int, list[str]] = defaultdict(list)
+        for pid in prompt_ids:
+            ds_index = self._find_ds_for_prompt(pid)
+            if ds_index is None:
+                raise KeyError(pid)
+            by_ds[ds_index].append(pid)
+        for ds_index, pids in by_ds.items():
+            self._staleness_guards[ds_index].mark_trained(pids)
 
     def _need_eval(self, step: int) -> bool:
         """Whether this rollout round should co-dispatch eval.
@@ -243,6 +287,48 @@ class RolloutSampler:
             task.add_done_callback(task_set.discard)
         return traj_groups
 
+    async def _take_multi_ds_batch(self, step: int) -> list[TrajectoryGroup]:
+        """Concurrently take each data source's quota from its own StalenessGuard."""
+        ds_indices = [
+            ds_index for ds_index in self._staleness_guards
+            if self._groups_per_step_by_ds[ds_index] > 0
+        ]
+        if not ds_indices:
+            return []
+        cancel_event = threading.Event()
+        tasks = [
+            asyncio.create_task(
+                asyncio.to_thread(
+                    self._staleness_guards[ds_index].take_batch,
+                    self._groups_per_step_by_ds[ds_index],
+                    self.timeout,
+                    cancel_event,
+                )
+            )
+            for ds_index in ds_indices
+        ]
+        try:
+            per_ds_groups = await asyncio.gather(*tasks)
+        except BaseException:
+            cancel_event.set()
+            for guard in self._staleness_guards.values():
+                guard.notify()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        missing = [
+            ds_index for ds_index, ds_groups in zip(ds_indices, per_ds_groups)
+            if not ds_groups
+        ]
+        if missing:
+            self._check_error()
+            if self.is_stopped():
+                return []
+            raise TimeoutError(
+                f"[staleness] step {step}: ds{missing[0]} no schedulable batch within {self.timeout}s; "
+                "a group due by its train-by version never became ready")
+        return [g for ds_groups in per_ds_groups for g in ds_groups]
+
     async def __call__(
         self,
         step: int,
@@ -253,19 +339,21 @@ class RolloutSampler:
         if self.is_fully_async:
             # fully_async runs rollout in a background thread; skip in-round eval
             # to avoid contending with it for the shared inference engine.
-            # Take the batch without letting any group miss its train-by version.
-            groups = self._staleness.take_batch(
-                target=self._groups_per_step,
-                timeout=self.timeout,
-            )
-            if not groups:
-                self._check_error()
-                if self.is_stopped():
-                    return []
-                # Never hand the trainer an empty batch.
-                raise TimeoutError(
-                    f"[staleness] step {step}: no schedulable batch within {self.timeout}s; "
-                    "a group due by its train-by version never became ready")
+            # Take each data source's quota without letting any group miss its train-by version.
+            if len(self._staleness_guards) == 1:
+                ds_index, guard = next(iter(self._staleness_guards.items()))
+                target = self._groups_per_step_by_ds[ds_index]
+                groups = guard.take_batch(target=target, timeout=self.timeout) if target > 0 else []
+                if target > 0 and not groups:
+                    self._check_error()
+                    if self.is_stopped():
+                        return []
+                    # Never hand the trainer an empty batch.
+                    raise TimeoutError(
+                        f"[staleness] step {step}: no schedulable batch within {self.timeout}s; "
+                        "a group due by its train-by version never became ready")
+            else:
+                groups = await self._take_multi_ds_batch(step)
             self._this_step_traj.extend(t for g in groups for t in g.trajectories)
             return groups
         elif self.config.rollout.sampler.name == "dynamic":
@@ -306,8 +394,13 @@ class RolloutSampler:
     def _flush_rollout_metrics(self) -> None:
         """Report accumulated rollout metrics for the current step (fully async only)."""
         # Finished groups waiting for the trainer.
-        metrics = {'rollout/ready_groups': self._staleness.size,
-                   'rollout/filter_drop': self._dropped_count}
+        metrics = {
+            'rollout/ready_groups': sum(g.size for g in self._staleness_guards.values()),
+            'rollout/filter_drop': self._dropped_count,
+        }
+        if len(self._staleness_guards) > 1:
+            for ds_index, guard in self._staleness_guards.items():
+                metrics[f'rollout_per_ds/ds{ds_index}_ready_groups'] = guard.size
         self._dropped_count = 0
         if self._this_step_traj:
             metrics['rollout/partial_ratio'] = self.calculate_partial_ratio(self._this_step_traj)
@@ -325,20 +418,25 @@ class RolloutSampler:
             track(metrics, self.step)
 
     def snapshot_trainable_groups(self) -> list[TrajectoryGroup]:
-        """Copy of the ready groups, for Trainer.save_ckpt."""
-        return self._staleness.snapshot_ready()
+        """Copy of the ready groups across all data sources, for Trainer.save_ckpt."""
+        groups: list[TrajectoryGroup] = []
+        for guard in self._staleness_guards.values():
+            groups.extend(guard.snapshot_ready())
+        return groups
 
     def resume(self) -> None:
         """Resume rollout loop. Advances step (new weight version)."""
         self.step += 1
-        if self._staleness is not None:
-            self._staleness.start_step(self.step)
+        for guard in self._staleness_guards.values():
+            guard.start_step(self.step)
         self._run_gate.set()
 
     def stop(self) -> None:
         """Stop rollout loop, signaling exit."""
         self._stopped = True
         self._run_gate.set()  # unblock any paused producer
+        for guard in self._staleness_guards.values():
+            guard.notify()
 
     def _set_fatal_error(self, exc: BaseException) -> None:
         """Called by any background thread on crash. Unblocks all waiting points."""
@@ -346,6 +444,8 @@ class RolloutSampler:
         self._stopped = True
         self._run_gate.set()
         self._cleanup_done.set()
+        for guard in self._staleness_guards.values():
+            guard.notify()
 
     def _check_error(self) -> None:
         """Called by main thread to re-raise background thread errors."""
@@ -353,14 +453,17 @@ class RolloutSampler:
             raise RuntimeError("Background thread crashed") from self._fatal_error
 
     def _note_first_version(self, trajectories) -> None:
-        """Report the group's first-token version to the guard."""
+        """Report the group's first-token version to its data source's guard."""
+        if not trajectories:
+            return
         versions = [t.start_rollout_weight_version for t in trajectories
                     if t.start_rollout_weight_version is not None and t.start_rollout_weight_version >= 0]
         if versions:
-            self._staleness.note_first_version(trajectories[0].prompt_id, min(versions))
+            first = trajectories[0]
+            self._staleness_guards[first.ds_index].note_first_version(first.prompt_id, min(versions))
 
     def _collect_groups_loop(self) -> None:
-        """Background thread: move complete, filtered groups from traj_queue to the guard."""
+        """Background thread: move complete, filtered groups from traj_queue to their guard."""
         logger.info("[fully_async] _collect_groups_loop started")
         try:
             while not self._stopped:
@@ -369,25 +472,30 @@ class RolloutSampler:
                     continue
 
                 prompt_id = group.prompt_id
+                ds_index = group.trajectories[0].ds_index
 
                 # Pre-process (filter, metrics)
                 group = self._pre_process(group, self.step)
                 if group is None:
                     self._dropped_count += 1
-                    self._staleness.drop(prompt_id)
+                    self._staleness_guards[ds_index].drop(prompt_id)
                     continue
 
                 self._note_first_version(group.trajectories)
-                self._staleness.mark_ready(prompt_id, group)
+                self._staleness_guards[ds_index].mark_ready(prompt_id, group)
         except Exception as e:
             self._set_fatal_error(e)
 
     async def rollout_loop(self) -> None:
-        """Continuously dispatch groups; _collect_groups_loop collects them."""
+        """Continuously dispatch groups across all data sources; _collect_groups_loop collects them."""
         running_tasks: set = set()
-        self._policy = create_strategy(self.config)
+        self._policies = {
+            ds_index: create_strategy(_DSConfigView(self.config, ds_index))
+            for ds_index in self._staleness_guards
+        }
         # resume() starts every later step.
-        self._staleness.start_step(self.step)
+        for guard in self._staleness_guards.values():
+            guard.start_step(self.step)
         self._admit_restored_groups()
 
         logger.info("[fully_async] rollout_loop started at step=%d", self.step)
@@ -406,9 +514,10 @@ class RolloutSampler:
                     if not self.wait_if_paused():
                         break
 
-                dispatch_count = self._staleness.dispatch_budget(self._policy)
-                # Called even with 0: put-back groups go out regardless. Single data source.
-                self._trigger_generation(dispatch_count, self.step, running_tasks, ds_index=0)
+                for ds_index, guard in self._staleness_guards.items():
+                    dispatch_count = guard.dispatch_budget(self._policies[ds_index])
+                    # Called even with 0: put-back groups go out regardless.
+                    self._trigger_generation(dispatch_count, self.step, running_tasks, ds_index=ds_index)
 
                 # Sleep briefly to avoid busy-spinning; the collector thread handles queue draining
                 await asyncio.sleep(1.0)
@@ -421,21 +530,23 @@ class RolloutSampler:
             logger.info("[fully_async] rollout_loop exited at step=%d", self.step)
 
     def _admit_restored_groups(self) -> None:
-        """Admit groups restored from a checkpoint, so the dispatch budget counts them."""
-        for datasource in self.datasources:
+        """Admit groups restored from a checkpoint, so each dispatch budget counts them."""
+        for ds_index, datasource in enumerate(self.datasources):
+            guard = self._staleness_guards[ds_index]
             for group in datasource.buffer:
-                self._staleness.admit(group.prompt_id)
+                guard.admit(group.prompt_id)
 
     def _trigger_generation(self, num, step, task_set, ds_index: int):
         """Start ``num`` new groups; in fully-async mode put-back groups go out first."""
         datasource = self.datasources[ds_index]
-        if self._staleness is None:
+        if not self._staleness_guards:
             traj_groups = datasource.get(num, step)
         else:
             # Put-back groups already hold a slot; admit() ignores them.
+            guard = self._staleness_guards[ds_index]
             traj_groups = datasource.get(datasource.get_buffer_length() + num, step)
             for traj_group in traj_groups:
-                self._staleness.admit(traj_group.prompt_id)
+                guard.admit(traj_group.prompt_id)
         for traj_group in traj_groups:
             task = asyncio.create_task(self.agentflow.generate(traj_group.trajectories))
             task_set.add(task)
@@ -702,7 +813,7 @@ class RolloutSampler:
             groups_dict = defaultdict(list)
             complete_groups_by_ds: dict[int, list[TrajectoryGroup]] = defaultdict(list)
             incomplete_count = 0
-            dropped_prompt_ids: set[str] = set()
+            dropped_by_ds: dict[int, set[str]] = defaultdict(set)
             for traj in remaining_items:
                 groups_dict[traj.prompt_id].append(traj)
             for prompt_id, trajs in groups_dict.items():
@@ -714,7 +825,7 @@ class RolloutSampler:
                     complete_groups_by_ds[ds_index].append(TrajectoryGroup(prompt_id=prompt_id, trajectories=trajs))
                 else:
                     incomplete_count += len(trajs)
-                    dropped_prompt_ids.add(prompt_id)
+                    dropped_by_ds[ds_index].add(prompt_id)
                     logger.warning(
                         "[step %d] cleanup: dropping incomplete group %s (%d/%d trajectories)",
                         step, prompt_id, len(trajs), expected_size,
@@ -725,7 +836,7 @@ class RolloutSampler:
                 self.datasources[ds_index].add(complete_groups)
                 restored_group_count += len(complete_groups)
                 restored_count += sum(len(g.trajectories) for g in complete_groups)
-                if self._staleness is not None:
+                if self._staleness_guards:
                     for g in complete_groups:
                         self._note_first_version(g.trajectories)
             logger.info("[step %d] cleanup: restored %d partial rollout groups (%d trajectories) to buffer",
@@ -736,9 +847,10 @@ class RolloutSampler:
             }
             track(metrics, step)
             # Free the slots of discarded groups only.
-            if self._staleness is not None:
-                for prompt_id in dropped_prompt_ids:
-                    self._staleness.drop(prompt_id)
+            if self._staleness_guards:
+                for ds_index, prompt_ids in dropped_by_ds.items():
+                    for prompt_id in prompt_ids:
+                        self._staleness_guards[ds_index].drop(prompt_id)
 
     def _pre_process(self, traj_group: TrajectoryGroup, step) -> TrajectoryGroup | None:
         """Collect metrics for a TrajectoryGroup and apply the data filter.
@@ -845,6 +957,16 @@ class StalenessGuard:
         """Ready groups waiting for the trainer."""
         return self._view_fast.ready
 
+    def has_entry(self, prompt_id: str) -> bool:
+        """Whether ``prompt_id`` is currently tracked by this guard."""
+        with self._lock:
+            return prompt_id in self._entries
+
+    def notify(self) -> None:
+        """Wake waiters (e.g. after stop or sibling cancellation)."""
+        with self._cond:
+            self._cond.notify_all()
+
     def train_by_of(self, prompt_id: str) -> Optional[int]:
         with self._lock:
             entry = self._entries.get(prompt_id)
@@ -922,12 +1044,17 @@ class StalenessGuard:
             self._refresh_view_locked()
             self._cond.notify_all()
 
-    def take_batch(self, target: int, timeout: float) -> list:
-        """Wait for ``target`` groups that keep every train-by; [] on timeout or stop."""
+    def take_batch(
+        self,
+        target: int,
+        timeout: float,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> list:
+        """Wait for ``target`` groups that keep every train-by; [] on timeout, stop, or cancel."""
         timeout_at = time.monotonic() + timeout
         with self._cond:
             while True:
-                if self._is_stopped():
+                if self._is_stopped() or (cancel_event is not None and cancel_event.is_set()):
                     return []
                 picked = self._try_take_locked(target)
                 if picked is not None:
@@ -1072,6 +1199,17 @@ class WindowedFifoPolicy(WindowPolicy):
         if anchor is None:
             return True
         return (seq - anchor) < self.window
+
+
+class _DSConfigView:
+    """Lightweight config proxy exposing a single ``data_sources[0]`` entry."""
+
+    def __init__(self, config, ds_index: int):
+        self._config = config
+        self.data_sources = [config.data_sources[ds_index]]
+
+    def __getattr__(self, name: str):
+        return getattr(self._config, name)
 
 
 def create_strategy(config) -> WindowPolicy:
