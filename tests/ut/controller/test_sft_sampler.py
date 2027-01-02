@@ -70,6 +70,10 @@ def fake_load_tokenizer(monkeypatch):
         "coda.agentflow.tokenizer_manager.load_tokenizer",
         lambda model_path, custom_chat_template=None: FAKE_TOKENIZERS[model_path](),
     )
+    monkeypatch.setattr(
+        "coda.agentflow.tokenizer_manager.detect_parser_names",
+        lambda tokenizer, model_path=None: (None, None),
+    )
 
 
 def make_sampler(groups=(), max_seq_len=None):

@@ -60,7 +60,6 @@ rollout:
 agentflow:
   dump_trajectory_path: "log/trajectories"
   tokenizer:
-    think_tags: ["<ernie:think>", "</ernie:think>"]
     generation_prompt_kwargs:
       enable_thinking: true
   router:
